@@ -64,6 +64,11 @@ const isKelasAtas = (k) => { const m = String(k || '').match(/^Kelas\s*(\d)/); r
 const ADMIN_DB_ID = 'db_admin';
 const ADMIN_DEFAULT_PASSWORD = 'admin123';
 const dbIdOf = (nama) => `db_${String(nama).replace(/\s+/g, '_').toLowerCase()}`;
+// Akun guru yang diatur dari menu Admin (password bawaan sama dengan aturan di layar login)
+const GURU_AKUN = [
+  ...KELAS_OPTIONS.map(k => ({ nama: k, id: dbIdOf(k), passBawaan: `guru${k.split(' ')[1]}` })),
+  ...GURU_MAPEL_LIST.map(g => ({ nama: g, id: dbIdOf(g), passBawaan: `guru${g.replace('Guru ', '').replace(/\s+/g, '').toLowerCase()}` })),
+];
 const SEKOLAH_FIELDS = ['namaSekolah', 'npsn', 'alamat', 'kotaTandatangan', 'logoUrl', 'logoKabUrl', 'kopBaris1', 'kopBaris2', 'emailSekolah'];
 const SEKOLAH_EMPTY = { namaSekolah: '', npsn: '', alamat: '', kotaTandatangan: '', logoUrl: '', logoKabUrl: '', kopBaris1: '', kopBaris2: '', emailSekolah: '' };
 // Data Admin menimpa data lama hanya bila sudah diisi
@@ -77,10 +82,17 @@ const mergeKepsekGuru = (profile, adm) => ({
   namaKepalaSekolah: (adm && adm.nama) || profile.namaKepalaSekolah || '',
   nipKepalaSekolah: (adm && adm.nip) || profile.nipKepalaSekolah || '',
 });
+// Nama & NIP guru dari Admin (per tahun ajaran). Mulai semester Genap boleh guru pengganti (genapNama/genapNip).
+const mergeGuruAdmin = (profile, g, semester) => {
+  if (!g) return profile;
+  if (semester === 'Genap' && g.genapNama) return { ...profile, nama: g.genapNama, nip: g.genapNip || '' };
+  return { ...profile, nama: g.nama || profile.nama || '', nip: g.nip || profile.nip || '' };
+};
 // Hook: baca data Admin (menunggu Auth anonim siap)
 const useAdminData = (tahun) => {
   const [sekolah, setSekolah] = useState({});
   const [kepsek, setKepsek] = useState({});
+  const [guru, setGuru] = useState({});
   const tahunKey = String(tahun || '').replace('/', '_');
   useEffect(() => {
     let unsubs = [];
@@ -90,10 +102,11 @@ const useAdminData = (tahun) => {
       if (!user) return;
       unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', 'sekolah'), snap => setSekolah(snap.exists() ? snap.data() : {}), err));
       unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `kepsek_${tahunKey}`), snap => setKepsek(snap.exists() ? snap.data() : {}), err));
+      unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `guru_${tahunKey}`), snap => setGuru(snap.exists() ? snap.data() : {}), err));
     });
     return () => { stop(); unsubs.forEach(u => u()); };
   }, [tahunKey]);
-  return { sekolah, kepsek };
+  return { sekolah, kepsek, guru };
 };
 
 // ==========================================
@@ -2164,6 +2177,46 @@ const AdminPortal = ({ onLogout }) => {
     setTahun(v); setTahunCustom('');
   };
 
+  // ---------- Guru (nama, NIP, guru pengganti Genap, reset password) ----------
+  const [guruDraft, setGuruDraft] = useState({});
+  const [resetId, setResetId] = useState(null);
+  const [resetPw, setResetPw] = useState('');
+  const [hapusFoto, setHapusFoto] = useState(true);
+  useEffect(() => onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `guru_${tahunKey}`),
+    snap => setGuruDraft(snap.exists() ? snap.data() : {})), [tahunKey]);
+  const ubahGuru = (id, field, val) => setGuruDraft(prev => ({ ...prev, [id]: { ...(prev[id] || {}), [field]: val } }));
+  const simpanGuru = async () => {
+    try {
+      await setDoc(doc(db, 'users', ADMIN_DB_ID, 'data', `guru_${tahunKey}`), guruDraft);
+      showToast(`Data guru ${tahun} tersimpan`);
+    } catch (err) { showToast('Gagal menyimpan', 'error'); }
+  };
+  const importGuru = async () => {
+    try {
+      const baru = { ...guruDraft }; let n = 0;
+      for (const a of GURU_AKUN) {
+        const sn = await getDoc(doc(db, 'users', a.id, 'data', `profile_${tahunKey}`));
+        if (sn.exists() && (sn.data().nama || sn.data().nip)) {
+          const cur = baru[a.id] || {};
+          baru[a.id] = { ...cur, nama: cur.nama || sn.data().nama || '', nip: cur.nip || sn.data().nip || '' };
+          n++;
+        }
+      }
+      setGuruDraft(baru);
+      showToast(n ? `${n} akun terisi dari data lama. Periksa lalu klik Simpan.` : `Belum ada data guru lama untuk ${tahun}`, n ? 'success' : 'error');
+    } catch (err) { showToast('Gagal mengambil data', 'error'); }
+  };
+  const resetPasswordGuru = async (a) => {
+    const pass = resetPw.trim() || a.passBawaan;
+    if (pass.length < 4) return showToast('Password minimal 4 karakter', 'error');
+    try {
+      await setDoc(doc(db, 'users', a.id, 'data', 'settings'), { password: pass }, { merge: true });
+      if (hapusFoto) await setDoc(doc(db, 'users', a.id, 'data', `profile_${tahunKey}`), { foto: '' }, { merge: true });
+      showToast(`Password ${a.nama} direset ke "${pass}"`);
+      setResetId(null); setResetPw('');
+    } catch (err) { showToast('Gagal mereset password', 'error'); }
+  };
+
   // ---------- Akun Admin ----------
   const [pw, setPw] = useState({ lama: '', baru: '', konfirmasi: '' });
   const gantiPassword = async (e) => {
@@ -2184,6 +2237,7 @@ const AdminPortal = ({ onLogout }) => {
   const tabs = [
     { id: 'sekolah', label: '🏫 Identitas Sekolah' },
     { id: 'kepsek', label: '👤 Kepala Sekolah' },
+    { id: 'guru', label: '👩‍🏫 Guru' },
     { id: 'akun', label: '🔒 Akun Admin' },
   ];
   const logoBox = (field, label, hint) => (
@@ -2297,6 +2351,61 @@ const AdminPortal = ({ onLogout }) => {
             </div>
           )}
 
+          {tab === 'guru' && (
+            <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="font-black text-slate-800">Guru Kelas &amp; Guru Mapel</h3>
+                <button onClick={importGuru} className="text-xs font-bold text-purple-700 bg-purple-50 hover:bg-purple-100 px-3 py-1.5 rounded-lg">Ambil dari data yang sudah ada</button>
+              </div>
+              <div>
+                <label className={lbl}>Tahun Ajaran</label>
+                <select value={TAHUN_OPTIONS.includes(tahun) ? tahun : '__lain__'} onChange={e => { if (e.target.value !== '__lain__') setTahun(e.target.value); }} className="bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm font-bold outline-none">
+                  {TAHUN_OPTIONS.map(t => <option key={t} value={t}>{t}</option>)}
+                  {!TAHUN_OPTIONS.includes(tahun) && <option value="__lain__">{tahun}</option>}
+                </select>
+              </div>
+              <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-100 rounded-lg p-2.5 leading-relaxed">
+                Nama dan NIP dipakai di rapor, Buku Induk, dan tanda tangan, serta disimpan <b>per tahun ajaran</b>. Bila guru berganti di tengah tahun,
+                isi bagian <b>"Guru berbeda mulai Semester Genap"</b>: rapor Ganjil tetap memakai guru lama, rapor Genap memakai guru baru.
+              </p>
+              {GURU_AKUN.map(a => {
+                const g = guruDraft[a.id] || {};
+                return (
+                  <div key={a.id} className="border border-slate-200 rounded-xl p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-bold text-sm text-slate-800">{a.nama}</p>
+                      <button onClick={() => { setResetId(resetId === a.id ? null : a.id); setResetPw(''); }} className="text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 px-2.5 py-1 rounded-lg">Reset Password</button>
+                    </div>
+                    <div className="grid sm:grid-cols-2 gap-2">
+                      <div><label className={lbl}>Nama Guru</label><input className={inputCls} value={g.nama || ''} onChange={e => ubahGuru(a.id, 'nama', e.target.value)} /></div>
+                      <div><label className={lbl}>NIP</label><input className={inputCls} value={g.nip || ''} onChange={e => ubahGuru(a.id, 'nip', e.target.value)} /></div>
+                    </div>
+                    <details className="text-xs" open={!!(g.genapNama || g.genapNip)}>
+                      <summary className="cursor-pointer font-bold text-slate-500">Guru berbeda mulai Semester Genap (opsional)</summary>
+                      <div className="grid sm:grid-cols-2 gap-2 mt-2">
+                        <div><label className={lbl}>Nama Guru Pengganti</label><input className={inputCls} value={g.genapNama || ''} onChange={e => ubahGuru(a.id, 'genapNama', e.target.value)} /></div>
+                        <div><label className={lbl}>NIP Pengganti</label><input className={inputCls} value={g.genapNip || ''} onChange={e => ubahGuru(a.id, 'genapNip', e.target.value)} /></div>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-1">Kosongkan bila tidak ada pergantian.</p>
+                    </details>
+                    {resetId === a.id && (
+                      <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 space-y-2">
+                        <p className="text-[11px] text-rose-800">Password akun <b>{a.nama}</b> akan diganti. Kosongkan kolom di bawah untuk memakai password bawaan (<b>{a.passBawaan}</b>).</p>
+                        <input type="text" className={inputCls} placeholder="Password baru (opsional)" value={resetPw} onChange={e => setResetPw(e.target.value)} />
+                        <label className="flex items-center gap-2 text-[11px] font-bold text-slate-700 cursor-pointer"><input type="checkbox" checked={hapusFoto} onChange={e => setHapusFoto(e.target.checked)} /> Hapus foto profil guru lama (tahun {tahun})</label>
+                        <div className="flex gap-2">
+                          <button onClick={() => { setResetId(null); setResetPw(''); }} className="px-3 py-1.5 border border-slate-200 bg-white rounded-lg text-xs font-bold text-slate-600">Batal</button>
+                          <button onClick={() => resetPasswordGuru(a)} className="px-3 py-1.5 bg-rose-600 text-white rounded-lg text-xs font-bold hover:bg-rose-700">Reset Sekarang</button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              <button onClick={simpanGuru} className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition">Simpan Data Guru {tahun}</button>
+            </div>
+          )}
+
           {tab === 'akun' && (
             <form onSubmit={gantiPassword} className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-3">
               <h3 className="font-black text-slate-800">Ubah Password Admin</h3>
@@ -2358,7 +2467,7 @@ export default function App() {
   // Data Admin (identitas sekolah, logo, kepala sekolah per tahun) menimpa data lama hanya bila sudah diisi Admin
   const admin = useAdminData(activeTahun);
   const settings = React.useMemo(() => mergeSekolah(settingsBase, admin.sekolah), [settingsBase, admin.sekolah]);
-  const profile = React.useMemo(() => mergeKepsekGuru(profileBase, admin.kepsek), [profileBase, admin.kepsek]);
+  const profile = React.useMemo(() => mergeGuruAdmin(mergeKepsekGuru(profileBase, admin.kepsek), admin.guru && admin.guru[dbId], activeSemester), [profileBase, admin.kepsek, admin.guru, dbId, activeSemester]);
   // Klik logo di layar login 5x (jeda antar klik maks. 2 detik) -> mode Admin
   const logoTapRef = React.useRef({ n: 0, t: 0 });
   const handleLogoTap = () => {
@@ -7174,7 +7283,7 @@ const GradesSection = ({ students, grades, attendance, ctx, showToast, tpNilaiAk
             {activeTab==='sumatif' && <>
               <button onClick={()=>setShowSettingsPanel(v=>!v)} className="flex items-center gap-1 bg-white/20 border border-white/30 text-white px-2.5 py-1.5 rounded-xl font-bold text-xs hover:bg-white/30 transition">⚙ Pengaturan</button>
               <button onClick={handleExport} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm"><Download size={12}/> Export</button>
-            </>}
+</>}
             {activeTab==='formatif' && (
               <button onClick={()=>setShowTpModal(true)} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">🎯 Kelola TP</button>
             )}
@@ -8273,7 +8382,7 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
                 <button onClick={handleExport} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">
                   <Download size={12}/> Export XLSX
                 </button>
-              </>
+</>
             )}
             {activeTab==='formatif' && (
               <button onClick={()=>setShowTpModal(true)} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">
@@ -8433,46 +8542,30 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
 // 5. SETTINGS COMPONENT
 // ==========================================
 const SettingsSection = ({ settings, profile, ctx, showToast }) => {
-  const [localSettings, setLocalSettings] = useState(settings);
-  const [localProfile, setLocalProfile] = useState(profile);
-
-  // Sync localProfile when profile prop changes (tahun ajaran berubah)
-  React.useEffect(() => { setLocalProfile(profile); }, [profile]);
-  React.useEffect(() => { setLocalSettings(settings); }, [settings]);
+  // Identitas sekolah, kepala sekolah, nama guru & NIP kini diatur di menu Admin.
+  // Di sini hanya: foto profil, password, dan saklar Nilai TP.
+  const [password, setPassword] = useState(settings.password || '');
+  const [foto, setFoto] = useState(profile.foto || '');
+  const [tpAktif, setTpAktif] = useState(!!settings.tpNilaiAktif);
+  React.useEffect(() => { setPassword(settings.password || ''); setTpAktif(!!settings.tpNilaiAktif); }, [settings.password, settings.tpNilaiAktif]);
+  React.useEffect(() => { setFoto(profile.foto || ''); }, [profile.foto]);
 
   const profileDocId = `profile_${ctx.activeTahun.replace('/', '_')}`;
 
   const handleSave = async () => {
-    if(!localSettings.password) {
-      return showToast("Password tidak boleh kosong", "error");
-    }
-
-    // settings global (password, logo, nama sekolah, kota TTD)
-    await setDoc(doc(db, 'users', ctx.dbId, 'data', 'settings'), localSettings);
-    // profile per tahun ajaran (nama guru, NIP, foto, kepala sekolah, NIP kepsek)
-    await setDoc(doc(db, 'users', ctx.dbId, 'data', profileDocId), localProfile);
-    
-    // Sync LocalStorage untuk nama sekolah secara global agar muncul saat login
-    localStorage.setItem('appLogoSekolah', localSettings.logoUrl || '');
-    localStorage.setItem('sg_schoolName', localSettings.namaSekolah || '');
-    
-    showToast("Pengaturan berhasil disimpan");
+    if (!password.trim()) return showToast('Password tidak boleh kosong', 'error');
+    try {
+      await setDoc(doc(db, 'users', ctx.dbId, 'data', 'settings'), { password }, { merge: true });
+      await setDoc(doc(db, 'users', ctx.dbId, 'data', profileDocId), { foto }, { merge: true });
+      showToast('Pengaturan berhasil disimpan');
+    } catch (err) { showToast('Gagal menyimpan pengaturan', 'error'); }
   };
 
   const handlePhotoUpload = (e) => {
     const file = e.target.files[0];
     if (file) {
       const reader = new FileReader();
-      reader.onloadend = () => setLocalProfile(prev => ({ ...prev, foto: reader.result }));
-      reader.readAsDataURL(file);
-    }
-  };
-
-  const handleLogoUpload = (e) => {
-    const file = e.target.files[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => setLocalSettings(prev => ({ ...prev, logoUrl: reader.result }));
+      reader.onloadend = () => setFoto(reader.result);
       reader.readAsDataURL(file);
     }
   };
@@ -8480,71 +8573,23 @@ const SettingsSection = ({ settings, profile, ctx, showToast }) => {
   return (
     <div className="max-w-4xl mx-auto space-y-6 pb-10 animate-fade-in">
       <div className="rounded-2xl p-3 md:p-4" style={{background:'linear-gradient(135deg,#5b21b6 0%,#6d28d9 55%,#4338ca 100%)'}}>
-        <h2 className="text-base font-black text-white">Pengaturan Sistem</h2>
-        <p className="text-purple-200 text-xs mt-0.5">Sesuaikan data sekolah, profil, dan akses login <span className="bg-white/20 px-1.5 py-0.5 rounded ml-1 font-bold">{ctx.loggedInKelas}</span></p>
+        <h2 className="text-base font-black text-white">Pengaturan</h2>
+        <p className="text-purple-200 text-xs mt-0.5">Foto profil dan akses login <span className="bg-white/20 px-1.5 py-0.5 rounded ml-1 font-bold">{ctx.loggedInKelas}</span></p>
       </div>
 
       <div className="grid md:grid-cols-2 gap-6">
-        
-        {/* Data Sekolah & Autentikasi */}
-        <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 space-y-5">
-          <div className="flex items-center gap-3 border-b border-slate-100 pb-3">
-            <Settings className="text-purple-700" />
-            <h3 className="font-bold text-slate-800 text-lg">Sekolah & Keamanan</h3>
-          </div>
-          
-          <div className="flex flex-col items-start gap-2 mb-2">
-            <label className="block text-sm font-bold text-slate-600">Logo Sekolah</label>
-            <div className="flex items-center gap-4">
-              <div className="w-16 h-16 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
-                {localSettings.logoUrl ? (
-                  <img src={localSettings.logoUrl} alt="Logo" className="w-full h-full object-cover" />
-                ) : (
-                  <BookOpen className="text-slate-300" />
-                )}
-              </div>
-              <label className="bg-white border border-slate-200 text-slate-600 px-3 py-2 rounded-lg text-xs font-bold cursor-pointer hover:bg-slate-50 transition">
-                Upload Logo Baru
-                <input type="file" accept="image/*" className="hidden" onChange={handleLogoUpload} />
-              </label>
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-sm font-bold text-slate-600 mb-1">Nama Sekolah</label>
-            <input type="text" value={localSettings.namaSekolah || ''} onChange={e => setLocalSettings({...localSettings, namaSekolah: e.target.value})} className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500" placeholder="Cth: SD Negeri Nusantara" />
-          </div>
-
-          <div>
-            <label className="block text-sm font-bold text-slate-600 mb-1">Kota Penandatanganan</label>
-            <input type="text" value={localSettings.kotaTandatangan || ''} onChange={e => setLocalSettings({...localSettings, kotaTandatangan: e.target.value})} className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500" placeholder="Cth: Sumenep" />
-          </div>
-          
-          <div className="pt-4 border-t border-slate-100">
-            <h4 className="font-bold text-slate-700 mb-3 text-sm flex items-center gap-2"><Lock size={16}/> Akses Login {ctx.loggedInKelas}</h4>
-            <div>
-              <label className="block text-xs font-bold text-slate-500 mb-1">Password Baru</label>
-              <input type="text" value={localSettings.password || ''} onChange={e => setLocalSettings({...localSettings, password: e.target.value})} className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500" />
-            </div>
-            <p className="text-[10px] text-amber-600 mt-2 font-bold bg-amber-50 p-2 rounded-lg border border-amber-100">Simpan perubahan dan gunakan password ini untuk login kelas ini berikutnya.</p>
-          </div>
-        </div>
-
-        {/* Profil Guru & Kepala Sekolah — per tahun ajaran */}
         <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 space-y-5">
           <div className="flex items-center gap-3 border-b border-slate-100 pb-3">
             <User className="text-purple-700" />
             <div>
-              <h3 className="font-bold text-slate-800 text-lg">Profil Guru {ctx.loggedInKelas}</h3>
+              <h3 className="font-bold text-slate-800 text-lg">Foto Profil</h3>
               <p className="text-xs text-purple-600 font-bold bg-purple-50 px-2 py-0.5 rounded mt-0.5 w-fit">Tahun Ajaran {ctx.activeTahun}</p>
             </div>
           </div>
-          <p className="text-[10px] text-slate-500 bg-slate-50 p-2 rounded-lg border border-slate-100">Data profil guru & kepala sekolah disimpan per tahun ajaran. Ganti tahun ajaran untuk mengisi data baru.</p>
-          
-          <div className="flex flex-col items-center gap-3 mb-2">
+          <div className="flex flex-col items-center gap-3">
             <div className="w-24 h-24 rounded-full bg-slate-100 border-4 border-white shadow-lg overflow-hidden relative group">
-              {localProfile.foto ? (
-                <img src={localProfile.foto} alt="Preview" className="w-full h-full object-cover" />
+              {foto ? (
+                <img src={foto} alt="Foto profil" className="w-full h-full object-cover" />
               ) : (
                 <User size={40} className="text-slate-300 absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2" />
               )}
@@ -8555,29 +8600,25 @@ const SettingsSection = ({ settings, profile, ctx, showToast }) => {
             </div>
             <p className="text-xs text-slate-400 font-bold bg-slate-50 px-3 py-1 rounded-full border border-slate-100">Klik foto untuk mengubah</p>
           </div>
-
-          <div>
-            <label className="block text-sm font-bold text-slate-600 mb-1">Nama Lengkap Guru</label>
-            <input type="text" value={localProfile.nama || ''} onChange={e => setLocalProfile({...localProfile, nama: e.target.value})} className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500" placeholder="Beserta Gelar" />
-          </div>
-          <div>
-            <label className="block text-sm font-bold text-slate-600 mb-1">NIP Guru</label>
-            <input type="text" value={localProfile.nip || ''} onChange={e => setLocalProfile({...localProfile, nip: e.target.value})} className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500" placeholder="Nomor Induk Pegawai" />
-          </div>
-
-          <div className="pt-4 border-t border-slate-100 space-y-4">
-            <h4 className="font-bold text-slate-700 text-sm">Data Kepala Sekolah</h4>
-            <div>
-              <label className="block text-sm font-bold text-slate-600 mb-1">Nama Kepala Sekolah</label>
-              <input type="text" value={localProfile.namaKepalaSekolah || ''} onChange={e => setLocalProfile({...localProfile, namaKepalaSekolah: e.target.value})} className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500" placeholder="Beserta Gelar" />
-            </div>
-            <div>
-              <label className="block text-sm font-bold text-slate-600 mb-1">NIP Kepala Sekolah</label>
-              <input type="text" value={localProfile.nipKepalaSekolah || ''} onChange={e => setLocalProfile({...localProfile, nipKepalaSekolah: e.target.value})} className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500" placeholder="Nomor Induk Pegawai" />
-            </div>
+          <div className="text-xs bg-slate-50 border border-slate-100 rounded-xl p-3 space-y-1">
+            <p className="text-slate-500">Nama: <b className="text-slate-800">{profile.nama || '-'}</b></p>
+            <p className="text-slate-500">NIP: <b className="text-slate-800">{profile.nip || '-'}</b></p>
+            <p className="text-[10px] text-slate-400 pt-1">Nama dan NIP guru diatur oleh Admin.</p>
           </div>
         </div>
 
+        <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 space-y-5">
+          <div className="flex items-center gap-3 border-b border-slate-100 pb-3">
+            <Settings className="text-purple-700" />
+            <h3 className="font-bold text-slate-800 text-lg">Keamanan</h3>
+          </div>
+          <div>
+            <h4 className="font-bold text-slate-700 mb-3 text-sm flex items-center gap-2"><Lock size={16}/> Akses Login {ctx.loggedInKelas}</h4>
+            <label className="block text-xs font-bold text-slate-500 mb-1">Password Baru</label>
+            <input type="text" value={password} onChange={e => setPassword(e.target.value)} className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500 text-sm" />
+            <p className="text-[10px] text-amber-600 mt-2 font-bold bg-amber-50 p-2 rounded-lg border border-amber-100">Simpan perubahan dan gunakan password ini untuk login berikutnya. Jika lupa, minta Admin mereset password.</p>
+          </div>
+        </div>
       </div>
 
       {/* Penilaian TP — opsi input nilai angka / CBT */}
@@ -8590,24 +8631,24 @@ const SettingsSection = ({ settings, profile, ctx, showToast }) => {
               <b> nilai angka per TP</b> atau <b>menarik nilai dari CBT</b>. Setelah aktif, di menu Rekap Nilai → Nilai TP muncul pilihan mode Centang atau Input Nilai/CBT.
             </p>
           </div>
-          <button type="button" role="switch" aria-checked={!!localSettings.tpNilaiAktif}
+          <button type="button" role="switch" aria-checked={tpAktif}
             onClick={async () => {
-              const v = !localSettings.tpNilaiAktif;
-              setLocalSettings(prev => ({ ...prev, tpNilaiAktif: v }));
+              const v = !tpAktif;
+              setTpAktif(v);
               try {
                 await setDoc(doc(db, 'users', ctx.dbId, 'data', 'settings'), { tpNilaiAktif: v }, { merge: true });
                 showToast(v ? 'Input nilai angka & CBT diaktifkan' : 'Kembali ke mode centang TP');
               } catch (err) { showToast('Gagal menyimpan pengaturan', 'error'); }
             }}
-            className={`shrink-0 w-12 h-7 rounded-full transition relative ${localSettings.tpNilaiAktif ? 'bg-purple-700' : 'bg-slate-300'}`}>
-            <span className={`absolute top-0.5 w-6 h-6 bg-white rounded-full shadow transition-all ${localSettings.tpNilaiAktif ? 'left-[22px]' : 'left-0.5'}`}></span>
+            className={`shrink-0 w-12 h-7 rounded-full transition relative ${tpAktif ? 'bg-purple-700' : 'bg-slate-300'}`}>
+            <span className={`absolute top-0.5 w-6 h-6 bg-white rounded-full shadow transition-all ${tpAktif ? 'left-[22px]' : 'left-0.5'}`}></span>
           </button>
         </div>
       </div>
 
       <div className="flex justify-end">
         <button onClick={handleSave} className="bg-purple-700 text-white px-8 py-3.5 rounded-xl font-bold hover:bg-purple-800 transition shadow-lg shadow-purple-200 flex items-center gap-2">
-          <Check size={20}/> Simpan Semua Pengaturan
+          <Check size={20}/> Simpan Foto &amp; Password
         </button>
       </div>
     </div>
@@ -9852,12 +9893,16 @@ function KepsekPortal({ onLogout, appSettings }) {
     return () => unsubs.forEach(u => u());
   }, [activeTahun]);
 
+  // Nama guru mengikuti menu Admin (per tahun ajaran, dan guru pengganti mulai Genap)
+  const adminK = useAdminData(activeTahun);
+
   // ── Data siap-pakai (sudah difilter tahun/semester) untuk setiap Guru ──
   const rosterArr = React.useMemo(() => {
     const todayStr = getTodayDate();
     const bulanIni = todayStr.slice(0, 7);
     return KEPSEK_ROSTER.map(r => {
       const d = roster[r.dbId] || {};
+      const profGuru = mergeGuruAdmin(d.profile || {}, adminK.guru && adminK.guru[r.dbId], activeSemester);
       const students = (d.students || []).filter(s => s.tahun === activeTahun);
       const attendance = (d.attendance || []).filter(a => a.tahun === activeTahun && a.semester === activeSemester);
       const journals = (d.journals || []).filter(j => j.tahun === activeTahun && j.semester === activeSemester);
@@ -9871,7 +9916,7 @@ function KepsekPortal({ onLogout, appSettings }) {
       const kelengkapanNilai = students.length ? Math.round((siswaAdaNilai.size / students.length) * 100) : 0;
       return {
         ...r,
-        namaGuru: d.profile?.nama || r.label,
+        namaGuru: profGuru.nama || r.label,
         fotoGuru: d.profile?.foto || '',
         namaSekolahGuru: d.settingsDoc?.namaSekolah || '',
         students, attendance, journals, tools, grades,
@@ -9880,7 +9925,7 @@ function KepsekPortal({ onLogout, appSettings }) {
         jumlahTools: tools.length, kelengkapanNilai,
       };
     });
-  }, [roster, activeTahun, activeSemester]);
+  }, [roster, activeTahun, activeSemester, adminK.guru]);
 
   const totalSiswa = rosterArr.filter(r => r.jenis === 'kelas').reduce((sum, r) => sum + r.students.length, 0);
   // Lookup nama siswa lintas akun: akun Guru Mapel tidak punya koleksi siswa sendiri,
