@@ -4,11 +4,12 @@ import {
   Download, AlertCircle, CheckCircle2, Lock,
   Edit2, Trash2, Upload, Image as ImageIcon, Settings, LogOut, Menu, X, Check,
   Zap, Bell, ChevronRight, CheckSquare, Folder, ChevronDown, ExternalLink, Shield,
-  TrendingUp, Eye, EyeOff, FileText
+  TrendingUp, Eye, EyeOff, FileText,
+  GraduationCap, Star, ClipboardList, BarChart3, MessageSquare, Filter, Save, ClipboardCheck, Plus
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously } from 'firebase/auth';
-import { getFirestore, collection, onSnapshot, doc, setDoc, updateDoc, deleteDoc, getDoc } from 'firebase/firestore';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, onSnapshot, doc, setDoc, updateDoc, deleteDoc, getDoc, getDocs, query, where } from 'firebase/firestore';
 
 // ==========================================
 // KONFIGURASI FIREBASE
@@ -24,7 +25,15 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-const db = getFirestore(app);
+// Cache lokal (IndexedDB): membuka/me-refresh aplikasi dalam waktu dekat hanya mengunduh dokumen yang BERUBAH,
+// bukan seluruh data lagi -> jumlah reads Firestore turun. Bila gagal (browser tidak mendukung), pakai mode biasa.
+const db = (() => {
+  try {
+    return initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
+  } catch (e) {
+    return getFirestore(app);
+  }
+})();
 
 const MAPEL_OPTIONS = [
   'Pendidikan Pancasila', 'Bahasa Indonesia', 'Matematika', 
@@ -45,6 +54,102 @@ const GURU_MAPEL_LIST = [
 ];
 
 const isGuruMapel = (loggedInKelas) => GURU_MAPEL_LIST.includes(loggedInKelas);
+
+// Kelas 5 & 6 (mis. 'Kelas 5', 'Kelas 6A') — dipakai Buku Induk untuk mapel Koding & KA
+const isKelasAtas = (k) => { const m = String(k || '').match(/^Kelas\s*(\d)/); return !!m && (m[1] === '5' || m[1] === '6'); };
+
+// ==========================================
+// ADMIN — identitas sekolah & kepala sekolah (satu sumber untuk semua akun)
+// ==========================================
+const ADMIN_DB_ID = 'db_admin';
+const ADMIN_DEFAULT_PASSWORD = 'admin123';
+const dbIdOf = (nama) => `db_${String(nama).replace(/\s+/g, '_').toLowerCase()}`;
+const SEKOLAH_FIELDS = ['namaSekolah', 'npsn', 'alamat', 'kotaTandatangan', 'logoUrl', 'logoKabUrl', 'kopBaris1', 'kopBaris2', 'emailSekolah'];
+const SEKOLAH_EMPTY = { namaSekolah: '', npsn: '', alamat: '', kotaTandatangan: '', logoUrl: '', logoKabUrl: '', kopBaris1: '', kopBaris2: '', emailSekolah: '' };
+// Data Admin menimpa data lama hanya bila sudah diisi
+const mergeSekolah = (base, adm) => {
+  const out = { ...base };
+  SEKOLAH_FIELDS.forEach(k => { if (adm && adm[k]) out[k] = adm[k]; });
+  return out;
+};
+const mergeKepsekGuru = (profile, adm) => ({
+  ...profile,
+  namaKepalaSekolah: (adm && adm.nama) || profile.namaKepalaSekolah || '',
+  nipKepalaSekolah: (adm && adm.nip) || profile.nipKepalaSekolah || '',
+});
+// Hook: baca data Admin (menunggu Auth anonim siap)
+const useAdminData = (tahun) => {
+  const [sekolah, setSekolah] = useState({});
+  const [kepsek, setKepsek] = useState({});
+  const tahunKey = String(tahun || '').replace('/', '_');
+  useEffect(() => {
+    let unsubs = [];
+    const err = (e) => console.log('Admin data:', e && e.message);
+    const stop = onAuthStateChanged(auth, user => {
+      unsubs.forEach(u => u()); unsubs = [];
+      if (!user) return;
+      unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', 'sekolah'), snap => setSekolah(snap.exists() ? snap.data() : {}), err));
+      unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `kepsek_${tahunKey}`), snap => setKepsek(snap.exists() ? snap.data() : {}), err));
+    });
+    return () => { stop(); unsubs.forEach(u => u()); };
+  }, [tahunKey]);
+  return { sekolah, kepsek };
+};
+
+// ==========================================
+// PENGATURAN PER SEMESTER (bobot sumatif/SAS, jumlah sumatif, daftar TP)
+// Disimpan di dokumen "<nama>__<Semester>". Jika dokumen semester itu belum ada, dipakai dokumen lama
+// (sebelum dipisah per semester) agar data lama tidak hilang. Mengubah satu semester TIDAK memengaruhi semester lain.
+// ==========================================
+const semDocRef = (dbId, baseName, sem) => doc(db, 'users', dbId, 'data', `${baseName}__${sem}`);
+const subscribeSemDoc = (dbId, baseName, sem, cb) => {
+  let legacy, own;
+  const emit = () => { if (own === undefined || legacy === undefined) return; cb(own || legacy || null); };
+  const u1 = onSnapshot(doc(db, 'users', dbId, 'data', baseName), snap => { legacy = snap.exists() ? snap.data() : null; emit(); });
+  const u2 = onSnapshot(semDocRef(dbId, baseName, sem), snap => { own = snap.exists() ? snap.data() : null; emit(); });
+  return () => { u1(); u2(); };
+};
+const NS_DEFAULT = { jumlahS: 4, bobotS: 70, bobotSAS: 30 };
+const nsFromDoc = (d) => d ? { jumlahS: d.jumlahS ?? 4, bobotS: d.bobotS ?? 70, bobotSAS: d.bobotSAS ?? 30, modeTP: d.modeTP || null } : { ...NS_DEFAULT };
+
+const resizeLogo = (file, max = 256) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onerror = () => reject(new Error('read'));
+  reader.onload = () => {
+    const img = new window.Image();
+    img.onerror = () => reject(new Error('img'));
+    img.onload = () => {
+      const r = Math.min(max / img.width, max / img.height, 1);
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * r); c.height = Math.round(img.height * r);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL('image/png'));
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+});
+
+
+// ==========================================
+// ROLE KEPALA SEKOLAH — Konfigurasi
+// ==========================================
+const KEPSEK_DB_ID = 'db_kepala_sekolah';
+const KEPSEK_DEFAULT_PASSWORD = 'kepsek123';
+
+// Roster seluruh akun Guru (kelas + guru mapel) yang datanya dipantau Kepala Sekolah.
+// dbId dibuat dengan rumus yang SAMA PERSIS dengan yang dipakai saat login Guru,
+// supaya Kepala Sekolah membaca database Firestore yang benar-benar sama.
+const KEPSEK_ROSTER = [
+  ...KELAS_OPTIONS.map(k => ({
+    key: k, label: `Guru ${k}`, kelasLabel: k,
+    dbId: `db_${k.replace(/\s+/g, '_').toLowerCase()}`, jenis: 'kelas'
+  })),
+  ...GURU_MAPEL_LIST.map(g => ({
+    key: g, label: g, kelasLabel: g.replace('Guru ', ''),
+    dbId: `db_${g.replace(/\s+/g, '_').toLowerCase()}`, jenis: 'mapel'
+  })),
+];
 
 // ==========================================
 // UTILITIES
@@ -159,6 +264,58 @@ const Modal = ({ isOpen, onClose, title, children }) => {
     </div>
   );
 };
+
+// ==========================================
+// REKAP DOWNLOAD MODAL — jendela mengambang untuk unduh rekap
+// (pilih bulan, tahun, lalu unduh PDF / XLSX)
+// ==========================================
+const RekapDownloadModal = ({ isOpen, onClose, title = 'Download Rekap', month, setMonth, year, setYear, extra, onPdf, onXlsx, note }) => {
+  const [busy, setBusy] = React.useState('');
+  const run = async (key, fn) => {
+    if (!fn || busy) return;
+    setBusy(key);
+    try { await fn(); } finally { setBusy(''); }
+  };
+  const selCls = 'w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-500';
+  return (
+    <Modal isOpen={isOpen} onClose={onClose} title={title}>
+      <div className="space-y-4">
+        {extra}
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-bold text-slate-500 mb-1">Bulan</label>
+            <select value={month} onChange={e => setMonth(e.target.value)} className={selCls}>
+              {Array.from({ length: 12 }, (_, i) => {
+                const m = (i + 1).toString().padStart(2, '0');
+                return <option key={m} value={m}>{new Date(2000, i, 1).toLocaleString('id-ID', { month: 'long' })}</option>;
+              })}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-slate-500 mb-1">Tahun</label>
+            <select value={year} onChange={e => setYear(e.target.value)} className={selCls}>
+              {[2025, 2026, 2027, 2028, 2029, 2030, 2031].map(y => <option key={y} value={String(y)}>{y}</option>)}
+            </select>
+          </div>
+        </div>
+        <div className={`grid gap-2 ${onXlsx ? 'grid-cols-2' : 'grid-cols-1'}`}>
+          <button onClick={() => run('pdf', onPdf)} disabled={!!busy}
+            className="flex items-center justify-center gap-1.5 bg-purple-700 text-white font-bold py-2.5 rounded-xl text-sm hover:bg-purple-800 transition shadow-md disabled:opacity-60">
+            <Download size={15}/> {busy === 'pdf' ? 'Memproses…' : 'Unduh PDF'}
+          </button>
+          {onXlsx && (
+            <button onClick={() => run('xlsx', onXlsx)} disabled={!!busy}
+              className="flex items-center justify-center gap-1.5 bg-emerald-600 text-white font-bold py-2.5 rounded-xl text-sm hover:bg-emerald-700 transition shadow-md disabled:opacity-60">
+              <Download size={15}/> {busy === 'xlsx' ? 'Memproses…' : 'Unduh XLSX'}
+            </button>
+          )}
+        </div>
+        {note && <p className="text-[11px] text-slate-400 leading-relaxed">{note}</p>}
+      </div>
+    </Modal>
+  );
+};
+
 
 // ==========================================
 // KOMPONEN UTAMA: RaporView (FINAL REVISI)
@@ -441,21 +598,29 @@ const RaporView = ({ ctx, students, grades, attendance, settings, profile, showT
       const absensi      = getAbsensi(siswa.id);
       let y = M;
 
-      // KOP
+      // KOP — logo kabupaten (kiri), teks di tengah, logo sekolah (kanan)
       const logoSize = 22;
-      if (settings?.logoUrl) {
-        try { pdf.addImage(settings.logoUrl,'PNG', M, y, logoSize, logoSize); } catch(e) {}
+      if (settings?.logoKabUrl) {
+        try { pdf.addImage(settings.logoKabUrl,'PNG', M, y, logoSize, logoSize); } catch(e) {}
       }
-      const kopCenterX = W/2 + (settings?.logoUrl ? 4 : 0);
+      if (settings?.logoUrl) {
+        try { pdf.addImage(settings.logoUrl,'PNG', W-M-logoSize, y, logoSize, logoSize); } catch(e) {}
+      }
+      const kopCenterX = W/2;
+      const kopTop = y;
       pdf.setFontSize(11); pdf.setFont('helvetica','normal'); pdf.setTextColor(15,30,80);
-      pdf.text('PEMERINTAH KABUPATEN PAMEKASAN', kopCenterX, y+4, {align:'center'});
-      pdf.text('DINAS PENDIDIKAN DAN KEBUDAYAAN', kopCenterX, y+9, {align:'center'});
+      let ky = y + 4;
+      const kopInstansi = [settings?.kopBaris1 || 'PEMERINTAH KABUPATEN PAMEKASAN', settings?.kopBaris2 || 'DINAS PENDIDIKAN DAN KEBUDAYAAN'];
+      kopInstansi.forEach(t => { pdf.text(String(t).toUpperCase(), kopCenterX, ky, {align:'center'}); ky += 5; });
       pdf.setFontSize(15); pdf.setFont('helvetica','bold');
-      pdf.text(namaSekolah.toUpperCase(), kopCenterX, y+16, {align:'center'});
+      pdf.text(namaSekolah.toUpperCase(), kopCenterX, ky + 2, {align:'center'});
+      let ly = ky + 2;
       pdf.setFontSize(10); pdf.setFont('helvetica','normal'); pdf.setTextColor(60,60,60);
-      pdf.text('Jl. Raya Pasean Kec. Pasean-Pamekasan (69356)', kopCenterX, y+21, {align:'center'});
-      pdf.text('email: sdnegeribindang2@gmail.com', kopCenterX, y+26, {align:'center'});
-      y += 30;
+      const kopLines = [];
+      pdf.splitTextToSize(String(settings?.alamat || 'Jl. Raya Pasean Kec. Pasean-Pamekasan (69356)'), W - 2*M - 2*logoSize - 6).forEach(t => kopLines.push(t));
+      kopLines.push('email: ' + (settings?.emailSekolah || 'sdnegeribindang2@gmail.com'));
+      kopLines.forEach(t => { ly += 5; pdf.text(t, kopCenterX, ly, {align:'center'}); });
+      y = Math.max(ly + 4, kopTop + 30);
       pdf.setLineWidth(1); pdf.setDrawColor(15,30,80);
       pdf.line(M, y, W-M, y);
       pdf.setLineWidth(0.3);
@@ -1005,7 +1170,7 @@ const HARI_LIST = ['Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'];
 const NAMA_BULAN = ['Januari','Februari','Maret','April','Mei','Juni',
                     'Juli','Agustus','September','Oktober','November','Desember'];
 const MAPEL_OPTIONS_AK = ['Pendidikan Pancasila','Bahasa Indonesia','Matematika',
-  'IPAS','Seni Budaya','Bahasa Madura','PAI','PJOK','Bahasa Inggris','Mulok','BK','Upacara','Istirahat'];
+  'IPAS','Seni Budaya','Bahasa Madura','PAI','PJOK','Bahasa Inggris','Mulok','Kokurikuler','Upacara','Istirahat'];
 
 // ─────────────────────────────────────────────────────────────
 // Helper: generate semua tanggal dalam rentang
@@ -1076,6 +1241,11 @@ const AkademikView = ({ ctx, settings, profile, showToast }) => {
     return init;
   });
   const [copyFrom,      setCopyFrom]      = React.useState(''); // kept to avoid ref errors
+  // Salin data jadwal dari semester/tahun lain
+  const [salinModal,    setSalinModal]    = React.useState(false);
+  const [salinTahun,    setSalinTahun]    = React.useState('');
+  const [salinSemester, setSalinSemester] = React.useState('');
+  const [salinLoading,  setSalinLoading]  = React.useState(false);
   // Modal tambah/edit sesi jadwal
   const [sesiModal,     setSesiModal]     = React.useState(false);
   const [sesiForm,      setSesiForm]      = React.useState({ jamMulai:'07:00', jamSelesai:'07:35', mapel:'', jp:'2', guru:'' });
@@ -1212,6 +1382,39 @@ const AkademikView = ({ ctx, settings, profile, showToast }) => {
     showToast(`Jadwal ${copyFrom} berhasil disalin ke ${activeHari}`, 'success');
     setCopyFrom('');
   };
+
+  // ── Salin data jadwal dari tahun ajaran / semester lain ──
+  const openSalinModal = () => {
+    setSalinTahun(ctx.activeTahun);
+    setSalinSemester(ctx.activeSemester === 'Ganjil' ? 'Genap' : 'Ganjil');
+    setSalinModal(true);
+  };
+  const handleSalinJadwal = async () => {
+    const srcKey = `${salinSemester}${salinTahun}`.replace(/[^a-zA-Z0-9]/g,'');
+    if (srcKey === (semKey || 'default')) { showToast('Sumber sama dengan semester aktif', 'error'); return; }
+    setSalinLoading(true);
+    try {
+      const snap = await getDoc(doc(db, 'users', ctx.dbId, 'jadwal', srcKey));
+      const src = snap.exists() ? (snap.data().jadwal || {}) : {};
+      const newJ = {};
+      HARI_LIST.forEach(h => { newJ[h] = JSON.parse(JSON.stringify(src[h] || [])); });
+      const total = HARI_LIST.reduce((a, h) => a + newJ[h].length, 0);
+      if (total === 0) {
+        showToast(`Belum ada data jadwal pada semester ${salinSemester} ${salinTahun}`, 'error');
+        return;
+      }
+      setJadwal(newJ);
+      await saveJadwal(newJ);
+      showToast(`${total} sesi dari semester ${salinSemester} ${salinTahun} berhasil disalin`, 'success');
+      setSalinModal(false);
+    } catch (err) {
+      console.error(err);
+      showToast('Gagal menyalin jadwal: ' + err.message, 'error');
+    } finally {
+      setSalinLoading(false);
+    }
+  };
+
 
   // ── Cetak Jadwal PDF ──
   const handleCetakJadwalPDF = async () => {
@@ -1562,10 +1765,16 @@ const AkademikView = ({ ctx, settings, profile, showToast }) => {
             <div className="text-xs text-slate-400 font-medium">
               {(jadwal[activeHari]||[]).length} sesi · {(jadwal[activeHari]||[]).reduce((a,s) => a + (parseInt(s.jp)||0), 0)} JP
             </div>
-            <button onClick={openAddSesi}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-white transition-all ${HARI_COLORS[activeHari].bg} hover:opacity-90 shadow-sm`}>
-              + Tambah Sesi {activeHari}
-            </button>
+            <div className="flex items-center gap-2 flex-wrap justify-end">
+              <button onClick={openSalinModal}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-purple-700 bg-purple-50 border border-purple-200 hover:bg-purple-100 transition-all">
+                📋 Salin Data
+              </button>
+              <button onClick={openAddSesi}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-white transition-all ${HARI_COLORS[activeHari].bg} hover:opacity-90 shadow-sm`}>
+                + Tambah Sesi {activeHari}
+              </button>
+            </div>
           </div>
 
           {/* Tabel Sesi — bersih, tanpa inline edit */}
@@ -1711,6 +1920,68 @@ const AkademikView = ({ ctx, settings, profile, showToast }) => {
         </>
       )}
 
+      {/* Modal Salin Data Jadwal — di luar renderJadwal agar tidak re-mount */}
+      {salinModal && (() => {
+        const totalSaatIni = HARI_LIST.reduce((a, h) => a + (jadwal[h] || []).length, 0);
+        const sumberSama = `${salinSemester}${salinTahun}`.replace(/[^a-zA-Z0-9]/g,'') === (semKey || 'default');
+        return (
+          <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
+            <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={() => !salinLoading && setSalinModal(false)}></div>
+            <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 animate-fade-in">
+              <div className="flex items-center justify-between mb-4">
+                <div>
+                  <h3 className="font-black text-slate-800">Salin Data Jadwal</h3>
+                  <p className="text-xs font-bold mt-0.5 text-purple-700">Tujuan: Semester {ctx.activeSemester} · {ctx.activeTahun}</p>
+                </div>
+                <button onClick={() => !salinLoading && setSalinModal(false)} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100">✕</button>
+              </div>
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-500 mb-1">Dari Tahun Ajaran</label>
+                    <select value={salinTahun} onChange={e => setSalinTahun(e.target.value)}
+                      className="w-full border border-slate-200 bg-slate-50 rounded-xl p-2.5 text-sm font-bold outline-none focus:ring-2 focus:ring-purple-400">
+                      {!TAHUN_OPTIONS.includes(ctx.activeTahun) && <option value={ctx.activeTahun}>{ctx.activeTahun}</option>}
+                      {TAHUN_OPTIONS.map(t => <option key={t} value={t}>{t}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-500 mb-1">Semester</label>
+                    <select value={salinSemester} onChange={e => setSalinSemester(e.target.value)}
+                      className="w-full border border-slate-200 bg-slate-50 rounded-xl p-2.5 text-sm font-bold outline-none focus:ring-2 focus:ring-purple-400">
+                      <option value="Ganjil">Ganjil</option>
+                      <option value="Genap">Genap</option>
+                    </select>
+                  </div>
+                </div>
+                {sumberSama && (
+                  <p className="text-xs font-bold text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2">
+                    Sumber sama dengan semester yang sedang aktif. Pilih tahun ajaran atau semester yang berbeda.
+                  </p>
+                )}
+                {!sumberSama && totalSaatIni > 0 && (
+                  <p className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-100 rounded-xl px-3 py-2">
+                    ⚠ Jadwal saat ini ({totalSaatIni} sesi) akan diganti dengan jadwal dari semester {salinSemester} {salinTahun}.
+                  </p>
+                )}
+                <p className="text-[11px] text-slate-400">Seluruh sesi dari hari Senin–Sabtu akan disalin ke semester yang sedang aktif.</p>
+              </div>
+              <div className="flex gap-2 mt-6">
+                <button onClick={() => setSalinModal(false)} disabled={salinLoading}
+                  className="flex-1 py-2.5 rounded-xl border border-slate-200 text-slate-600 text-sm font-bold hover:bg-slate-50 disabled:opacity-50">
+                  Batal
+                </button>
+                <button onClick={handleSalinJadwal} disabled={salinLoading || sumberSama}
+                  className="flex-1 py-2.5 rounded-xl text-white text-sm font-bold transition-all bg-purple-700 hover:bg-purple-800 disabled:opacity-50">
+                  {salinLoading ? 'Menyalin…' : '📋 Salin Jadwal'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+
       {/* Modal Tambah/Edit Sesi — di luar renderJadwal agar tidak re-mount */}
       {sesiModal && (
         <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
@@ -1796,15 +2067,271 @@ const LiveClock = () => {
   return <p className="text-base font-black text-purple-700 leading-none">{h}:{m}</p>;
 };
 
+// ==========================================
+// PORTAL ADMIN (masuk: klik logo di layar login 5x, lalu password admin)
+// Tidak ada pengaturan kelas/rombel — daftar kelas tetap Kelas 1–6.
+// ==========================================
+const AdminPortal = ({ onLogout }) => {
+  const [tab, setTab] = useState('sekolah');
+  const [toasts, setToasts] = useState([]);
+  const showToast = useCallback((message, type = 'success') => {
+    const id = generateId();
+    setToasts(prev => [...prev, { id, message, type }]);
+    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 3000);
+  }, []);
+  const inputCls = "w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm outline-none focus:ring-2 focus:ring-purple-500";
+  const lbl = "block text-xs font-bold text-slate-500 mb-1";
+
+  // ---------- Identitas Sekolah ----------
+  const [sekolahForm, setSekolahForm] = useState(SEKOLAH_EMPTY);
+  useEffect(() => onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', 'sekolah'),
+    snap => setSekolahForm({ ...SEKOLAH_EMPTY, ...(snap.exists() ? snap.data() : {}) })), []);
+
+  const handleLogo = async (field, e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try { const url = await resizeLogo(f); setSekolahForm(p => ({ ...p, [field]: url })); }
+    catch (err) { showToast('Gagal memproses logo', 'error'); }
+    e.target.value = '';
+  };
+  const saveSekolah = async () => {
+    if (!sekolahForm.namaSekolah.trim()) return showToast('Nama sekolah wajib diisi', 'error');
+    try {
+      await setDoc(doc(db, 'users', ADMIN_DB_ID, 'data', 'sekolah'), sekolahForm, { merge: true });
+      localStorage.setItem('sg_schoolName', sekolahForm.namaSekolah);
+      localStorage.setItem('appLogoSekolah', sekolahForm.logoUrl || '');
+      showToast('Identitas sekolah tersimpan');
+    } catch (err) { showToast('Gagal menyimpan', 'error'); }
+  };
+  const importSekolah = async () => {
+    try {
+      let src = {};
+      for (const nm of KELAS_OPTIONS) {
+        const s = await getDoc(doc(db, 'users', dbIdOf(nm), 'data', 'settings'));
+        if (s.exists() && s.data().namaSekolah) { src = s.data(); break; }
+      }
+      if (!src.namaSekolah) {
+        const k = await getDoc(doc(db, 'users', KEPSEK_DB_ID, 'data', 'settings'));
+        if (k.exists()) src = k.data();
+      }
+      if (!src.namaSekolah && !src.logoUrl) return showToast('Belum ada data lama yang bisa diambil', 'error');
+      setSekolahForm(p => ({ ...p, namaSekolah: p.namaSekolah || src.namaSekolah || '', kotaTandatangan: p.kotaTandatangan || src.kotaTandatangan || '', logoUrl: p.logoUrl || src.logoUrl || '' }));
+      showToast('Data lama diambil. Periksa lalu klik Simpan.');
+    } catch (err) { showToast('Gagal mengambil data', 'error'); }
+  };
+
+  // ---------- Kepala Sekolah (per tahun ajaran) ----------
+  const [tahun, setTahun] = useState(TAHUN_OPTIONS[0]);
+  const [tahunCustom, setTahunCustom] = useState('');
+  const tahunKey = tahun.replace('/', '_');
+  const [semester, setSemester] = useState('Ganjil');
+  const [aktif, setAktif] = useState(null);
+  const aktifAwalRef = React.useRef(false);
+  useEffect(() => onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', 'aktif'), snap => {
+    const d = snap.exists() ? snap.data() : null;
+    setAktif(d);
+    if (d && d.tahun && !aktifAwalRef.current) { aktifAwalRef.current = true; setTahun(d.tahun); setSemester(d.semester || 'Ganjil'); }
+  }), []);
+  const tetapkanAktif = async () => {
+    try {
+      await setDoc(doc(db, 'users', ADMIN_DB_ID, 'data', 'aktif'), { tahun, semester }, { merge: true });
+      showToast(`Aktif: ${tahun} · ${semester}. Guru & Kepala Sekolah otomatis memakainya saat login.`);
+    } catch (err) { showToast('Gagal menyimpan', 'error'); }
+  };
+  const [kepsekForm, setKepsekForm] = useState({ nama: '', nip: '' });
+  useEffect(() => onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `kepsek_${tahunKey}`),
+    snap => setKepsekForm({ nama: '', nip: '', ...(snap.exists() ? snap.data() : {}) })), [tahunKey]);
+  const saveKepsek = async () => {
+    try {
+      await setDoc(doc(db, 'users', ADMIN_DB_ID, 'data', `kepsek_${tahunKey}`), { nama: kepsekForm.nama || '', nip: kepsekForm.nip || '' }, { merge: true });
+      showToast(`Data kepala sekolah ${tahun} tersimpan`);
+    } catch (err) { showToast('Gagal menyimpan', 'error'); }
+  };
+  const importKepsek = async () => {
+    try {
+      for (const nm of KELAS_OPTIONS) {
+        const s = await getDoc(doc(db, 'users', dbIdOf(nm), 'data', `profile_${tahunKey}`));
+        if (s.exists() && s.data().namaKepalaSekolah) {
+          setKepsekForm({ nama: s.data().namaKepalaSekolah || '', nip: s.data().nipKepalaSekolah || '' });
+          return showToast('Data lama diambil. Periksa lalu klik Simpan.');
+        }
+      }
+      showToast(`Belum ada data kepala sekolah lama untuk ${tahun}`, 'error');
+    } catch (err) { showToast('Gagal mengambil data', 'error'); }
+  };
+  const pakaiTahunCustom = () => {
+    const v = tahunCustom.trim();
+    if (!/^\d{4}\/\d{4}$/.test(v)) return showToast('Format tahun: 2031/2032', 'error');
+    setTahun(v); setTahunCustom('');
+  };
+
+  // ---------- Akun Admin ----------
+  const [pw, setPw] = useState({ lama: '', baru: '', konfirmasi: '' });
+  const gantiPassword = async (e) => {
+    e.preventDefault();
+    try {
+      const ref = doc(db, 'users', ADMIN_DB_ID, 'data', 'settings');
+      const snap = await getDoc(ref);
+      const current = (snap.exists() && snap.data().password) || ADMIN_DEFAULT_PASSWORD;
+      if (pw.lama !== current) return showToast('Password lama salah', 'error');
+      if (!pw.baru || pw.baru.length < 4) return showToast('Password baru minimal 4 karakter', 'error');
+      if (pw.baru !== pw.konfirmasi) return showToast('Konfirmasi password tidak cocok', 'error');
+      await setDoc(ref, { password: pw.baru }, { merge: true });
+      setPw({ lama: '', baru: '', konfirmasi: '' });
+      showToast('Password Admin berhasil diubah');
+    } catch (err) { showToast('Gagal mengubah password', 'error'); }
+  };
+
+  const tabs = [
+    { id: 'sekolah', label: '🏫 Identitas Sekolah' },
+    { id: 'kepsek', label: '👤 Kepala Sekolah' },
+    { id: 'akun', label: '🔒 Akun Admin' },
+  ];
+  const logoBox = (field, label, hint) => (
+    <div className="flex items-center gap-4">
+      <div className="w-16 h-16 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
+        {sekolahForm[field] ? <img src={sekolahForm[field]} alt={label} className="w-full h-full object-contain" /> : <BookOpen className="text-slate-300" />}
+      </div>
+      <div className="space-y-1">
+        <p className="text-xs font-bold text-slate-600">{label}</p>
+        <p className="text-[11px] text-slate-400">{hint}</p>
+        <div className="flex items-center gap-2">
+          <label className="bg-white border border-slate-200 text-slate-600 px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer hover:bg-slate-50">
+            Upload<input type="file" accept="image/*" className="hidden" onChange={e => handleLogo(field, e)} />
+          </label>
+          {sekolahForm[field] && <button onClick={() => setSekolahForm(p => ({ ...p, [field]: '' }))} className="text-xs font-bold text-red-500">Hapus</button>}
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <ErrorBoundary>
+      <div className="min-h-screen bg-slate-50 pb-10">
+        <div className="fixed top-3 right-3 z-[9999] space-y-2">
+          {toasts.map(t => (
+            <div key={t.id} className={`px-4 py-2.5 rounded-xl text-sm font-bold shadow-lg text-white ${t.type === 'error' ? 'bg-red-500' : 'bg-emerald-600'}`}>{t.message}</div>
+          ))}
+        </div>
+
+        <div className="px-4 py-3 flex items-center justify-between" style={{ background: 'linear-gradient(135deg,#1e0533 0%,#3b0764 55%,#4c1d95 100%)' }}>
+          <div>
+            <h1 className="text-white font-black text-base">SIAP GURU — Admin</h1>
+            <p className="text-purple-200 text-xs">Identitas sekolah, logo kop, dan kepala sekolah</p>
+          </div>
+          <button onClick={onLogout} className="flex items-center gap-1.5 bg-white/15 border border-white/25 text-white px-3 py-1.5 rounded-xl text-xs font-bold hover:bg-white/25 transition">
+            <LogOut size={14} /> Keluar
+          </button>
+        </div>
+
+        <div className="max-w-3xl mx-auto px-4 mt-4 space-y-4">
+          <div className="flex flex-wrap gap-1.5 bg-white border border-slate-200 rounded-2xl p-1.5 shadow-sm">
+            {tabs.map(t => (
+              <button key={t.id} onClick={() => setTab(t.id)}
+                className={`px-3 py-2 rounded-xl text-xs font-bold transition ${tab === t.id ? 'bg-purple-700 text-white shadow' : 'text-slate-500 hover:bg-slate-50'}`}>{t.label}</button>
+            ))}
+          </div>
+
+          {tab === 'sekolah' && (
+            <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-black text-slate-800">Identitas Sekolah</h3>
+                <button onClick={importSekolah} className="text-xs font-bold text-purple-700 bg-purple-50 hover:bg-purple-100 px-3 py-1.5 rounded-lg">Ambil dari data yang sudah ada</button>
+              </div>
+              <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-100 rounded-lg p-2">Berlaku untuk semua guru dan Kepala Sekolah. Selama kolom di sini kosong, aplikasi tetap memakai data lama.</p>
+              <div className="space-y-3 p-3 rounded-xl border border-slate-100 bg-slate-50/50">
+                <p className="text-[11px] font-bold text-slate-500">Logo pada Kop Dokumen — logo kabupaten di sebelah kiri, logo sekolah di sebelah kanan</p>
+                {logoBox('logoKabUrl', 'Logo Kabupaten (kiri kop)', 'Format PNG/JPG, latar transparan lebih baik.')}
+                {logoBox('logoUrl', 'Logo Sekolah (kanan kop)', 'Juga tampil di layar login dan header aplikasi.')}
+              </div>
+              <div><label className={lbl}>Nama Sekolah</label><input className={inputCls} value={sekolahForm.namaSekolah} onChange={e => setSekolahForm({ ...sekolahForm, namaSekolah: e.target.value })} /></div>
+              <div><label className={lbl}>NPSN</label><input className={inputCls} value={sekolahForm.npsn} onChange={e => setSekolahForm({ ...sekolahForm, npsn: e.target.value })} /></div>
+              <div><label className={lbl}>Alamat Sekolah</label><textarea rows={2} className={inputCls} value={sekolahForm.alamat} onChange={e => setSekolahForm({ ...sekolahForm, alamat: e.target.value })} /></div>
+              <div><label className={lbl}>Kota Penandatanganan</label><input className={inputCls} value={sekolahForm.kotaTandatangan} onChange={e => setSekolahForm({ ...sekolahForm, kotaTandatangan: e.target.value })} /></div>
+              <div className="pt-3 border-t border-slate-100 space-y-3">
+                <h4 className="font-black text-slate-700 text-sm">Kop Surat (Rapor)</h4>
+                <p className="text-[11px] text-slate-500">Kop memakai logo, nama sekolah, dan alamat di atas. Baris instansi dan email boleh dikosongkan (kosong = memakai tulisan bawaan kop).</p>
+                <div><label className={lbl}>Baris Instansi 1</label><input className={inputCls} placeholder="mis. PEMERINTAH KABUPATEN ..." value={sekolahForm.kopBaris1} onChange={e => setSekolahForm({ ...sekolahForm, kopBaris1: e.target.value })} /></div>
+                <div><label className={lbl}>Baris Instansi 2</label><input className={inputCls} placeholder="mis. DINAS PENDIDIKAN DAN KEBUDAYAAN" value={sekolahForm.kopBaris2} onChange={e => setSekolahForm({ ...sekolahForm, kopBaris2: e.target.value })} /></div>
+                <div><label className={lbl}>Email Sekolah</label><input className={inputCls} value={sekolahForm.emailSekolah} onChange={e => setSekolahForm({ ...sekolahForm, emailSekolah: e.target.value })} /></div>
+              </div>
+              <button onClick={saveSekolah} className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition">Simpan Identitas Sekolah</button>
+            </div>
+          )}
+
+          {tab === 'kepsek' && (
+            <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-black text-slate-800">Tahun Ajaran, Semester &amp; Kepala Sekolah</h3>
+                <button onClick={importKepsek} className="text-xs font-bold text-purple-700 bg-purple-50 hover:bg-purple-100 px-3 py-1.5 rounded-lg">Ambil dari data yang sudah ada</button>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <div>
+                  <label className={lbl}>Tahun Ajaran</label>
+                  <select value={TAHUN_OPTIONS.includes(tahun) ? tahun : '__lain__'} onChange={e => { if (e.target.value !== '__lain__') setTahun(e.target.value); }} className="bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm font-bold outline-none">
+                    {TAHUN_OPTIONS.map(t => <option key={t} value={t}>{t}</option>)}
+                    {!TAHUN_OPTIONS.includes(tahun) && <option value="__lain__">{tahun}</option>}
+                  </select>
+                </div>
+                <div>
+                  <label className={lbl}>Semester</label>
+                  <select value={semester} onChange={e => setSemester(e.target.value)} className="bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm font-bold outline-none">
+                    <option value="Ganjil">Ganjil</option>
+                    <option value="Genap">Genap</option>
+                  </select>
+                </div>
+                <div className="flex gap-1.5">
+                  <input value={tahunCustom} onChange={e => setTahunCustom(e.target.value)} placeholder="Tahun lain: 2031/2032" className="bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm outline-none w-44" />
+                  <button onClick={pakaiTahunCustom} className="px-3 bg-slate-100 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-200">Pakai</button>
+                </div>
+              </div>
+              <div className="rounded-xl border border-purple-100 bg-purple-50/60 p-3 space-y-2">
+                <p className="text-xs font-bold text-purple-800">Tahun ajaran &amp; semester aktif</p>
+                <p className="text-sm text-slate-700">Saat ini: <b>{aktif && aktif.tahun ? `${aktif.tahun} · ${aktif.semester}` : 'belum ditetapkan'}</b></p>
+                <p className="text-[11px] text-slate-500 leading-relaxed">Guru dan Kepala Sekolah otomatis masuk ke tahun ajaran &amp; semester yang ditetapkan saat login. Mereka tetap bisa memilih tahun atau semester lain secara manual untuk melihat data lama.</p>
+                <button onClick={tetapkanAktif} className="w-full bg-purple-700 text-white font-bold py-2.5 rounded-xl hover:bg-purple-800 transition text-sm">Tetapkan {tahun} · {semester} sebagai Aktif</button>
+              </div>
+              <div><label className={lbl}>Nama Kepala Sekolah</label><input className={inputCls} value={kepsekForm.nama} onChange={e => setKepsekForm({ ...kepsekForm, nama: e.target.value })} /></div>
+              <div><label className={lbl}>NIP Kepala Sekolah</label><input className={inputCls} value={kepsekForm.nip} onChange={e => setKepsekForm({ ...kepsekForm, nip: e.target.value })} /></div>
+              <p className="text-[11px] text-slate-500">Jika tahun ajaran ini belum diisi di sini, aplikasi memakai data kepala sekolah lama untuk tahun tersebut.</p>
+              <button onClick={saveKepsek} className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition">Simpan Data Kepala Sekolah {tahun}</button>
+            </div>
+          )}
+
+          {tab === 'akun' && (
+            <form onSubmit={gantiPassword} className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-3">
+              <h3 className="font-black text-slate-800">Ubah Password Admin</h3>
+              <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-100 rounded-lg p-2 font-semibold">Sebaiknya ganti password bawaan (admin123) setelah login pertama.</p>
+              <div><label className={lbl}>Password Lama</label><input type="password" className={inputCls} value={pw.lama} onChange={e => setPw({ ...pw, lama: e.target.value })} required /></div>
+              <div><label className={lbl}>Password Baru</label><input type="password" className={inputCls} value={pw.baru} onChange={e => setPw({ ...pw, baru: e.target.value })} required /></div>
+              <div><label className={lbl}>Konfirmasi Password Baru</label><input type="password" className={inputCls} value={pw.konfirmasi} onChange={e => setPw({ ...pw, konfirmasi: e.target.value })} required /></div>
+              <button type="submit" className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition">Ubah Password</button>
+            </form>
+          )}
+        </div>
+      </div>
+    </ErrorBoundary>
+  );
+};
+
 export default function App() {
-  const [isEntered, setIsEntered] = useState(() => localStorage.getItem('sg_session_loggedInKelas') ? true : false);
+  const [isEntered, setIsEntered] = useState(() => !!(localStorage.getItem('sg_session_loggedInKelas') || ['kepsek', 'admin'].includes(localStorage.getItem('sg_session_role'))));
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  // Peran aktif sesi ini: 'guru' (default, tidak mengubah alur lama) atau 'kepsek'
+  const [role, setRole] = useState(() => {
+    if (localStorage.getItem('sg_session_role') === 'kepsek') return 'kepsek';
+    if (localStorage.getItem('sg_session_role') === 'admin') return 'admin';
+    if (localStorage.getItem('sg_session_loggedInKelas')) return 'guru';
+    return '';
+  });
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [toasts, setToasts] = useState([]);
 
   // Login Credentials States
   const [loginKelas, setLoginKelas] = useState('Kelas 1');
+  // Tab cepat di layar login: 'guru' (default, tampilkan dropdown kelas seperti biasa)
+  // atau 'kepsek' (langsung tanpa dropdown, karena akun Kepala Sekolah cuma satu).
+  const [loginMode, setLoginMode] = useState('guru');
   const [loginUser, setLoginUser] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [showPass, setShowPass] = useState(false);
@@ -1820,14 +2347,25 @@ export default function App() {
   const [customTahunInput, setCustomTahunInput] = useState('');
 
   // Data States
-  const [settings, setSettings] = useState({ 
+  const [settingsBase, setSettings] = useState({ 
     logoUrl: '', 
     namaSekolah: 'SD NEGERI NUSANTARA',
     kotaTandatangan: '',
     username: '',
     password: ''
   });
-  const [profile, setProfile] = useState({ nama: '', nip: '', foto: '', namaKepalaSekolah: '', nipKepalaSekolah: '' });
+  const [profileBase, setProfile] = useState({ nama: '', nip: '', foto: '', namaKepalaSekolah: '', nipKepalaSekolah: '' });
+  // Data Admin (identitas sekolah, logo, kepala sekolah per tahun) menimpa data lama hanya bila sudah diisi Admin
+  const admin = useAdminData(activeTahun);
+  const settings = React.useMemo(() => mergeSekolah(settingsBase, admin.sekolah), [settingsBase, admin.sekolah]);
+  const profile = React.useMemo(() => mergeKepsekGuru(profileBase, admin.kepsek), [profileBase, admin.kepsek]);
+  // Klik logo di layar login 5x (jeda antar klik maks. 2 detik) -> mode Admin
+  const logoTapRef = React.useRef({ n: 0, t: 0 });
+  const handleLogoTap = () => {
+    const now = Date.now(); const r = logoTapRef.current;
+    r.n = (now - r.t < 2000) ? r.n + 1 : 1; r.t = now;
+    if (r.n >= 5) { r.n = 0; setLoginMode('admin'); setLoginKelas('Administrator'); setLoginPass(''); }
+  };
   const [students, setStudents] = useState([]);
   const [allStudentsByKelas, setAllStudentsByKelas] = useState({}); // untuk guru mapel
   const [allAttendanceByKelas, setAllAttendanceByKelas] = useState({}); // untuk guru mapel
@@ -1855,6 +2393,7 @@ export default function App() {
   }, []);
 
   // Fetch Data HANYA JIKA SUDAH LOGIN & dbId TERSEDIA
+  // Pengaturan akun & tahun/semester tersimpan (tidak perlu dibaca ulang saat ganti tahun/semester)
   useEffect(() => {
     if (!isEntered || !dbId) return;
 
@@ -1873,25 +2412,46 @@ export default function App() {
         if (d.semester) setActiveSemester(d.semester);
       }
     });
+    return () => { unsubSettings(); unsubTahunSemester(); };
+  }, [isEntered, dbId]);
+
+  // Data utama HANYA untuk tahun ajaran aktif (hemat reads). Ganti semester tidak membaca ulang.
+  useEffect(() => {
+    if (!isEntered || !dbId) return;
+
     const unsubProfile = onSnapshot(doc(db, 'users', dbId, 'data', `profile_${activeTahun.replace('/', '_')}`), (snap) => {
       if (snap.exists()) setProfile(snap.data());
       else setProfile({ nama: '', nip: '', foto: '' });
     });
-    const unsubStudents = onSnapshot(collection(db, 'users', dbId, 'students'), (snap) => {
+    const unsubStudents = onSnapshot(query(collection(db, 'users', dbId, 'students'), where('tahun', '==', activeTahun)), (snap) => {
       setStudents(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
-    const unsubAttendance = onSnapshot(collection(db, 'users', dbId, 'attendance'), (snap) => {
+    const unsubAttendance = onSnapshot(query(collection(db, 'users', dbId, 'attendance'), where('tahun', '==', activeTahun)), (snap) => {
       setAttendance(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
-    const unsubJournals = onSnapshot(collection(db, 'users', dbId, 'journals'), (snap) => {
+    const unsubJournals = onSnapshot(query(collection(db, 'users', dbId, 'journals'), where('tahun', '==', activeTahun)), (snap) => {
       setJournals(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
-    const unsubTools = onSnapshot(collection(db, 'users', dbId, 'tools'), (snap) => {
+    const unsubTools = onSnapshot(query(collection(db, 'users', dbId, 'tools'), where('tahun', '==', activeTahun)), (snap) => {
       setTools(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
-    const unsubGrades = onSnapshot(collection(db, 'users', dbId, 'grades'), (snap) => {
+    const unsubGrades = onSnapshot(query(collection(db, 'users', dbId, 'grades'), where('tahun', '==', activeTahun)), (snap) => {
       setGrades(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+
+    return () => {
+      unsubProfile();
+      unsubStudents();
+      unsubAttendance();
+      unsubJournals();
+      unsubTools();
+      unsubGrades();
+    };
+  }, [isEntered, dbId, activeTahun]);
+
+  // Jadwal & kalender akademik per semester
+  useEffect(() => {
+    if (!isEntered || !dbId) return;
 
     // === SUBSCRIPTION JADWAL ===
     const semKey = `${activeSemester}${activeTahun}`.replace(/[^a-zA-Z0-9]/g, '');
@@ -1927,18 +2487,7 @@ export default function App() {
       () => {}
     );
 
-    return () => {
-      unsubSettings();
-      unsubTahunSemester();
-      unsubProfile();
-      unsubStudents();
-      unsubAttendance();
-      unsubJournals();
-      unsubTools();
-      unsubGrades();
-      unsubJadwal();
-      unsubKalender();
-    };
+    return () => { unsubJadwal(); unsubKalender(); };
   }, [isEntered, dbId, activeTahun, activeSemester]);
 
   // Fetch semua siswa dan absensi dari kelas 1-6 untuk guru mapel
@@ -1947,23 +2496,81 @@ export default function App() {
     const unsubs = [];
     KELAS_OPTIONS.forEach(kelas => {
       const kelasDbId = `db_${kelas.replace(' ', '_').toLowerCase()}`;
-      unsubs.push(onSnapshot(collection(db, 'users', kelasDbId, 'students'), (snap) => {
+      unsubs.push(onSnapshot(query(collection(db, 'users', kelasDbId, 'students'), where('tahun', '==', activeTahun)), (snap) => {
         const siswa = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         setAllStudentsByKelas(prev => ({ ...prev, [kelas]: siswa }));
       }));
-      unsubs.push(onSnapshot(collection(db, 'users', kelasDbId, 'attendance'), (snap) => {
+      unsubs.push(onSnapshot(query(collection(db, 'users', kelasDbId, 'attendance'), where('tahun', '==', activeTahun)), (snap) => {
         const att = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         setAllAttendanceByKelas(prev => ({ ...prev, [kelas]: att }));
       }));
     });
     return () => unsubs.forEach(u => u());
-  }, [isEntered, loggedInKelas]);
+  }, [isEntered, loggedInKelas, activeTahun]);
+
+  // Saat login: pakai tahun ajaran & semester aktif yang ditetapkan Admin (bisa diganti manual setelah masuk)
+  const terapkanAktifAdmin = async (targetDbId) => {
+    try {
+      const a = await getDoc(doc(db, 'users', ADMIN_DB_ID, 'data', 'aktif'));
+      if (a.exists() && a.data().tahun && a.data().semester) {
+        const { tahun, semester } = a.data();
+        await setDoc(doc(db, 'users', targetDbId, 'data', 'tahunSemester'), { tahun, semester }, { merge: true });
+        setActiveTahun(tahun); setActiveSemester(semester);
+      }
+    } catch (err) { console.log('Gagal menerapkan tahun/semester aktif:', err && err.message); }
+  };
 
   const handleLogin = async (e) => {
     e.preventDefault();
     setIsLoggingIn(true);
 
     try {
+      // ROLE ADMIN — alur login terpisah
+      if (loginKelas === 'Administrator') {
+        const adminRef = doc(db, 'users', ADMIN_DB_ID, 'data', 'settings');
+        const adminSnap = await getDoc(adminRef);
+        let adminValid = false;
+        if (adminSnap.exists() && adminSnap.data().password) {
+          adminValid = adminSnap.data().password === loginPass;
+        } else if (loginPass === ADMIN_DEFAULT_PASSWORD) {
+          adminValid = true;
+          await setDoc(adminRef, { password: ADMIN_DEFAULT_PASSWORD }, { merge: true });
+        }
+        if (adminValid) {
+          setRole('admin');
+          setIsEntered(true);
+          localStorage.setItem('sg_session_role', 'admin');
+          showToast('Berhasil masuk sebagai Admin');
+        } else {
+          showToast('Password salah!', 'error');
+        }
+        return;
+      }
+
+      // ROLE KEPALA SEKOLAH — alur login terpisah, tidak menyentuh logika login Guru di bawah
+      if (loginKelas === 'Kepala Sekolah') {
+        const kepsekSettingsRef = doc(db, 'users', KEPSEK_DB_ID, 'data', 'settings');
+        const kepsekSnap = await getDoc(kepsekSettingsRef);
+        let kepsekValid = false;
+        if (kepsekSnap.exists()) {
+          const kdata = kepsekSnap.data();
+          if ((kdata.password || KEPSEK_DEFAULT_PASSWORD) === loginPass) kepsekValid = true;
+        } else if (loginPass === KEPSEK_DEFAULT_PASSWORD) {
+          kepsekValid = true;
+          await setDoc(kepsekSettingsRef, { password: KEPSEK_DEFAULT_PASSWORD, namaSekolah: settings.namaSekolah }, { merge: true });
+        }
+        if (kepsekValid) {
+          await terapkanAktifAdmin(KEPSEK_DB_ID);
+          setRole('kepsek');
+          setIsEntered(true);
+          localStorage.setItem('sg_session_role', 'kepsek');
+          showToast('Berhasil masuk sebagai Kepala Sekolah');
+        } else {
+          showToast('Password salah!', 'error');
+        }
+        return;
+      }
+
       // Buat ID Database berdasarkan kelas/mapel yang dipilih
       const targetDbId = `db_${loginKelas.replace(/\s+/g, '_').toLowerCase()}`;
       const settingsRef = doc(db, 'users', targetDbId, 'data', 'settings');
@@ -1992,6 +2599,7 @@ export default function App() {
       }
 
       if (isLoginValid) {
+        await terapkanAktifAdmin(targetDbId);
         setLoggedInKelas(loginKelas);
         setDbId(targetDbId);
         setIsEntered(true);
@@ -2017,6 +2625,10 @@ export default function App() {
     setDbId('');
     localStorage.removeItem('sg_session_loggedInKelas');
     localStorage.removeItem('sg_session_dbId');
+    setRole('');
+    localStorage.removeItem('sg_session_role');
+    setLoginMode('guru');
+    setLoginKelas('Kelas 1');
     
     // Reset States supaya data tidak bocor ke login berikutnya
     setProfile({ nama: '', nip: '', foto: '' });
@@ -2047,7 +2659,7 @@ export default function App() {
           <div className="absolute top-0 right-0 w-40 h-40 rounded-full pointer-events-none" style={{background:'radial-gradient(circle,#f5f3ff,transparent)',filter:'blur(30px)',marginRight:-40,marginTop:-40}}></div>
 
           {/* Logo */}
-          <div className="flex justify-center mb-3 relative z-10">
+          <div className="flex justify-center mb-3 relative z-10 select-none cursor-default" onClick={handleLogoTap}>
             {settings.logoUrl ? (
               <img src={settings.logoUrl} alt="Logo Sekolah" className="w-20 h-20 object-contain" />
             ) : (
@@ -2059,30 +2671,60 @@ export default function App() {
 
           <p className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-1 relative z-10">{settings.namaSekolah}</p>
           <h1 className="text-3xl font-black mb-1 relative z-10" style={{color:'#4c1d95'}}>SIAP GURU</h1>
-          <p className="text-slate-500 font-semibold mb-7 relative z-10 text-sm">Portal Manajemen Kelas Terpadu</p>
+          <p className="text-slate-500 font-semibold mb-6 relative z-10 text-sm">Portal Manajemen Kelas Terpadu</p>
+
+          {/* Pintasan cepat: Guru vs Kepala Sekolah — sengaja dibuat beda tampilan, bukan cuma opsi dropdown */}
+          <div className="flex gap-1.5 p-1.5 rounded-2xl mb-5 relative z-10" style={{background:'#f5f3ff'}}>
+            <button type="button" onClick={() => { setLoginMode('guru'); setLoginKelas('Kelas 1'); setLoginPass(''); }}
+              className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-xl font-black text-xs transition-all ${loginMode === 'guru' ? 'bg-white shadow-md' : 'text-slate-400 hover:text-slate-500'}`}
+              style={loginMode === 'guru' ? { color: '#5b21b6' } : {}}>
+              <User size={15} /> Guru
+            </button>
+            <button type="button" onClick={() => { setLoginMode('kepsek'); setLoginKelas('Kepala Sekolah'); setLoginPass(''); }}
+              className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-xl font-black text-xs transition-all ${loginMode === 'kepsek' ? 'bg-white shadow-md' : 'text-slate-400 hover:text-slate-500'}`}
+              style={loginMode === 'kepsek' ? { color: '#b45309' } : {}}>
+              <GraduationCap size={15} /> Kepala Sekolah
+            </button>
+          </div>
 
           <form onSubmit={handleLogin} className="space-y-4 relative z-10 text-left">
-            <div>
-              <label className="block text-xs font-bold text-slate-500 mb-1 ml-1">Masuk Sebagai</label>
-              <div className="relative">
-                <Shield size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-purple-400 pointer-events-none" />
-                <select
-                  value={loginKelas} onChange={(e)=>setLoginKelas(e.target.value)} required
-                  className="w-full pl-10 pr-4 py-3 border rounded-xl font-bold outline-none focus:ring-2 cursor-pointer text-sm transition"
-                  style={{background:'#f5f3ff',borderColor:'#ddd6fe',color:'#4c1d95','--tw-ring-color':'#7c3aed'}}
-                >
-                  {KELAS_OPTIONS.map(k => <option key={k} value={k}>Guru {k}</option>)}
-                  {GURU_MAPEL_LIST.map(g => <option key={g} value={g}>{g}</option>)}
-                </select>
+            {loginMode === 'guru' ? (
+              <div>
+                <label className="block text-xs font-bold text-slate-500 mb-1 ml-1">Masuk Sebagai</label>
+                <div className="relative">
+                  <Shield size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-purple-400 pointer-events-none" />
+                  <select
+                    value={loginKelas} onChange={(e)=>setLoginKelas(e.target.value)} required
+                    className="w-full pl-10 pr-4 py-3 border rounded-xl font-bold outline-none focus:ring-2 cursor-pointer text-sm transition"
+                    style={{background:'#f5f3ff',borderColor:'#ddd6fe',color:'#4c1d95','--tw-ring-color':'#7c3aed'}}
+                  >
+                    {KELAS_OPTIONS.map(k => <option key={k} value={k}>Guru {k}</option>)}
+                    {GURU_MAPEL_LIST.map(g => <option key={g} value={g}>{g}</option>)}
+                  </select>
+                </div>
               </div>
-            </div>
+            ) : loginMode === 'admin' ? (
+              <div className="flex items-center gap-2.5 px-3.5 py-3 rounded-xl" style={{background:'#f0fdfa', border:'1px solid #99f6e4'}}>
+                <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0" style={{background:'#99f6e4'}}>
+                  <Settings size={16} style={{color:'#0f766e'}} />
+                </div>
+                <p className="text-xs font-bold" style={{color:'#115e59'}}>Masuk sebagai Admin — atur identitas sekolah, logo kop, dan kepala sekolah.</p>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2.5 px-3.5 py-3 rounded-xl" style={{background:'#fffbeb', border:'1px solid #fde68a'}}>
+                <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0" style={{background:'#fde68a'}}>
+                  <GraduationCap size={16} style={{color:'#b45309'}} />
+                </div>
+                <p className="text-xs font-bold" style={{color:'#92400e'}}>Masuk sebagai Kepala Sekolah — pantau kehadiran, jurnal, nilai, dan kinerja seluruh guru.</p>
+              </div>
+            )}
 
             <div className="relative">
               <Lock size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
               <input
                 type={showPass ? 'text' : 'password'} value={loginPass} onChange={(e)=>setLoginPass(e.target.value)} required
                 className="w-full pl-10 pr-11 py-3 bg-slate-50 border border-slate-200 rounded-xl font-medium outline-none focus:ring-2 text-sm transition"
-                style={{'--tw-ring-color':'#7c3aed'}}
+                style={{'--tw-ring-color': loginMode === 'kepsek' ? '#d97706' : loginMode === 'admin' ? '#0f766e' : '#7c3aed'}}
                 placeholder="Password"
               />
               <button type="button" onClick={() => setShowPass(v => !v)} className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 transition">
@@ -2093,11 +2735,15 @@ export default function App() {
             <button
               type="submit" disabled={isLoggingIn}
               className="w-full text-white font-black py-3.5 rounded-xl transition-all flex items-center justify-center gap-2 mt-1 shadow-lg"
-              style={{background: isLoggingIn ? '#6d28d9' : 'linear-gradient(135deg,#5b21b6,#4f46e5)', boxShadow:'0 6px 20px rgba(109,40,217,0.40)'}}
+              style={loginMode === 'admin'
+                ? { background: isLoggingIn ? '#115e59' : 'linear-gradient(135deg,#0f766e,#14b8a6)', boxShadow:'0 6px 20px rgba(15,118,110,0.40)' }
+                : loginMode === 'kepsek'
+                ? { background: isLoggingIn ? '#b45309' : 'linear-gradient(135deg,#d97706,#f59e0b)', boxShadow:'0 6px 20px rgba(217,119,6,0.40)' }
+                : { background: isLoggingIn ? '#6d28d9' : 'linear-gradient(135deg,#5b21b6,#4f46e5)', boxShadow:'0 6px 20px rgba(109,40,217,0.40)' }}
             >
               {isLoggingIn ? (
                 <><span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin"></span> Memverifikasi...</>
-              ) : 'Masuk Aplikasi'}
+              ) : loginMode === 'admin' ? (<><Settings size={17}/> Masuk sebagai Admin</>) : loginMode === 'kepsek' ? (<><GraduationCap size={17}/> Masuk sebagai Kepala Sekolah</>) : 'Masuk Aplikasi'}
             </button>
 
             <div className="mt-4 text-center text-xs font-medium text-slate-400 bg-slate-50 p-3 rounded-xl border border-purple-50">
@@ -2108,6 +2754,16 @@ export default function App() {
       </div>
       </ErrorBoundary>
     );
+  }
+
+  // ROLE ADMIN — portal terpisah
+  if (role === 'admin') {
+    return <AdminPortal onLogout={handleLogout} />;
+  }
+
+  // ROLE KEPALA SEKOLAH — tampilkan portal terpisah, tidak memengaruhi render Guru di bawah
+  if (role === 'kepsek') {
+    return <KepsekPortal onLogout={handleLogout} appSettings={settings} />;
   }
 
   const guruMapelMode = isGuruMapel(loggedInKelas);
@@ -2132,7 +2788,7 @@ export default function App() {
         { id: 'grades',     icon: Award,         label: 'Rekap Nilai' },
         { id: 'statistik',  icon: TrendingUp,    label: 'Statistik' },
         { id: 'tools',      icon: FolderOpen,    label: 'Perangkat' },
-        { id: 'bukuinduk',  icon: FileText,      label: 'Buku Induk' },
+        { id: 'bukuinduk',  icon: FileText,      label: 'Rapor dan Buku Induk' },
       ];
 
   // Siswa difilter dan DIURUTKAN SESUAI ABJAD
@@ -2273,9 +2929,9 @@ export default function App() {
           {activeTab === 'journal' && !guruMapelMode && <JournalSection journals={classJournals} attendance={classAttendance} students={classStudents} ctx={filterCtx} showToast={showToast} settings={settings} profile={profile} />}
           {activeTab === 'journal' && guruMapelMode && <JournalSectionGuruMapel journals={classJournals} allStudentsByKelas={allStudentsByKelas} allAttendanceByKelas={allAttendanceByKelas} ctx={filterCtx} showToast={showToast} settings={settings} profile={profile} mapelGuru={mapelGuru} />}
           {activeTab === 'tools' && <ToolsSection tools={classTools} ctx={filterCtx} showToast={showToast} guruMapelMode={guruMapelMode} />}
-          {activeTab === 'grades' && !guruMapelMode && <GradesSection students={classStudents} grades={classGrades} attendance={classAttendance} ctx={filterCtx} showToast={showToast} />}
-          {activeTab === 'grades' && guruMapelMode && <GradesSectionGuruMapel allStudentsByKelas={allStudentsByKelas} grades={classGrades} ctx={filterCtx} showToast={showToast} mapelGuru={mapelGuru} />}
-          {activeTab === 'bukuinduk' && !guruMapelMode && <BukuIndukSection students={classStudents} grades={classGrades} attendance={classAttendance} ctx={filterCtx} showToast={showToast} profile={profile} settings={settings} />}
+          {activeTab === 'grades' && !guruMapelMode && <GradesSection students={classStudents} grades={classGrades} attendance={classAttendance} ctx={filterCtx} showToast={showToast} tpNilaiAktif={!!settings.tpNilaiAktif} />}
+          {activeTab === 'grades' && guruMapelMode && <GradesSectionGuruMapel allStudentsByKelas={allStudentsByKelas} grades={classGrades} ctx={filterCtx} showToast={showToast} mapelGuru={mapelGuru} tpNilaiAktif={!!settings.tpNilaiAktif} />}
+          {activeTab === 'bukuinduk' && !guruMapelMode && <BukuIndukSection students={classStudents} grades={classGrades} attendance={classAttendance} gradesTahun={grades.filter(g => g.tahun === activeTahun)} attendanceTahun={attendance.filter(a => a.tahun === activeTahun)} ctx={filterCtx} showToast={showToast} profile={profile} settings={settings} />}
           {activeTab === 'settings' && <SettingsSection settings={settings} profile={profile} ctx={filterCtx} showToast={showToast} />}
           {activeTab === 'akademik' && (
             <AkademikView
@@ -2351,12 +3007,12 @@ export default function App() {
 // ==========================================
 // KKTP CHART COMPONENT (dengan toggle Sumatif / Nilai Akhir)
 // ==========================================
-const KKTPChart = ({ grades, hasGrades, kktpInterval, mapelGuru, allStudentsByKelas }) => {
+const KKTPChart = ({ grades, hasGrades, getIv, mapelGuru, allStudentsByKelas }) => {
   const KKTP_DEF = [
-    { label:'Perlu Bimbingan', color:'#ef4444' },
-    { label:'Berkembang',      color:'#f59e0b' },
-    { label:'Cakap',           color:'#3b82f6' },
-    { label:'Mahir',           color:'#10b981' },
+    { label:'Kurang', color:'#ef4444' },
+    { label:'Memadai',      color:'#f59e0b' },
+    { label:'Baik',           color:'#3b82f6' },
+    { label:'Istimewa',           color:'#10b981' },
   ];
   // Guru mapel: satu mapel tapi tampil semua kelas 1-6 sekaligus
   // Guru kelas: semua mapel
@@ -2397,8 +3053,8 @@ const KKTPChart = ({ grades, hasGrades, kktpInterval, mapelGuru, allStudentsByKe
     }
   }, [S_OPTIONS]);
 
-  const iv = kktpInterval || [40, 65, 85];
-  const getKKTPIdx = (v) => {
+  const getKKTPIdx = (v, mp) => {
+    const iv = getIv ? getIv(mp) : [40, 65, 85];
     if (v <= iv[0]) return 0;
     if (v <= iv[1]) return 1;
     if (v <= iv[2]) return 2;
@@ -2427,7 +3083,7 @@ const KKTPChart = ({ grades, hasGrades, kktpInterval, mapelGuru, allStudentsByKe
         const recs = filteredGrades.filter(g => g.mapel === mapelGuru && g.kelas === kelas);
         if (!recs.length) return null;
         const counts = [0,0,0,0];
-        recs.forEach(g => { const v = getVal(g); if (v !== null) counts[getKKTPIdx(v)]++; });
+        recs.forEach(g => { const v = getVal(g); if (v !== null) counts[getKKTPIdx(v, mapelGuru)]++; });
         const total = counts.reduce((a,b)=>a+b,0);
         if (!total) return null;
         return { mapel: kelas, counts, total };
@@ -2436,7 +3092,7 @@ const KKTPChart = ({ grades, hasGrades, kktpInterval, mapelGuru, allStudentsByKe
         const recs = filteredGrades.filter(g => g.mapel === m);
         if (!recs.length) return null;
         const counts = [0,0,0,0];
-        recs.forEach(g => { const v = getVal(g); if (v !== null) counts[getKKTPIdx(v)]++; });
+        recs.forEach(g => { const v = getVal(g); if (v !== null) counts[getKKTPIdx(v, m)]++; });
         const total = counts.reduce((a,b)=>a+b,0);
         if (!total) return null;
         return { mapel: m.replace('Pendidikan ','Pend. ').replace('Bahasa ','B. '), counts, total };
@@ -2630,7 +3286,7 @@ const KehadiranChart = ({ attendance }) => {
 // ==========================================
 // KKTP PER SISWA — seluruh siswa, nilai sumatif S1-S4 per mapel
 // ==========================================
-const KKTPperSiswa = ({ students, allStudentsByKelas, grades, kktpInterval, guruMapelMode, mapelGuru, activeTahun }) => {
+const KKTPperSiswa = ({ students, allStudentsByKelas, grades, getIv, guruMapelMode, mapelGuru, activeTahun }) => {
   // S_OPTIONS dinamis dari data grades + opsi Nilai Akhir untuk semua guru
   const S_OPTIONS = React.useMemo(() => {
     const maxS = Math.max(0, ...grades.map(g => {
@@ -2656,14 +3312,13 @@ const KKTPperSiswa = ({ students, allStudentsByKelas, grades, kktpInterval, guru
   }, [S_OPTIONS]);
 
   const MAPEL_LIST = ['Pendidikan Pancasila','Bahasa Indonesia','Matematika','IPAS','Seni Budaya','Bahasa Madura'];
-  const iv = kktpInterval || [40, 65, 85];
   const KKTP = [
-    { label:'Perlu Bimbingan', color:'#ef4444', bg:'#fef2f2', border:'#fecaca' },
-    { label:'Berkembang',      color:'#f59e0b', bg:'#fffbeb', border:'#fde68a' },
-    { label:'Cakap',           color:'#3b82f6', bg:'#eff6ff', border:'#bfdbfe' },
-    { label:'Mahir',           color:'#10b981', bg:'#ecfdf5', border:'#a7f3d0' },
+    { label:'Kurang', color:'#ef4444', bg:'#fef2f2', border:'#fecaca' },
+    { label:'Memadai',      color:'#f59e0b', bg:'#fffbeb', border:'#fde68a' },
+    { label:'Baik',           color:'#3b82f6', bg:'#eff6ff', border:'#bfdbfe' },
+    { label:'Istimewa',           color:'#10b981', bg:'#ecfdf5', border:'#a7f3d0' },
   ];
-  const getKKTP = (v) => v <= iv[0] ? 0 : v <= iv[1] ? 1 : v <= iv[2] ? 2 : 3;
+  const getKKTP = (v, mp) => { const iv = getIv ? getIv(mp) : [40, 65, 85]; return v <= iv[0] ? 0 : v <= iv[1] ? 1 : v <= iv[2] ? 2 : 3; };
 
   // Hitung nilai berdasarkan pilihan dropdown
   const getNilai = (g) => {
@@ -2695,7 +3350,7 @@ const KKTPperSiswa = ({ students, allStudentsByKelas, grades, kktpInterval, guru
         const v = getNilai(g);
         if (v === null) return null;
         const label = m.replace('Pendidikan ','Pend. ').replace('Bahasa ','B. ');
-        return { mapel: label, nilai: v, kktp: getKKTP(v) };
+        return { mapel: label, nilai: v, kktp: getKKTP(v, m) };
       }).filter(Boolean);
       return { ...s, idx, mapelNilai };
     });
@@ -2738,7 +3393,7 @@ const KKTPperSiswa = ({ students, allStudentsByKelas, grades, kktpInterval, guru
       if (!g) return null;
       const v = getNilai(g);
       if (v === null) return null;
-      return { mapel: m.replace('Pendidikan ','Pend. ').replace('Bahasa ','B. '), nilai: v, kktp: getKKTP(v) };
+      return { mapel: m.replace('Pendidikan ','Pend. ').replace('Bahasa ','B. '), nilai: v, kktp: getKKTP(v, m) };
     }).filter(Boolean);
     return { ...s, mapelNilai };
   });
@@ -3067,7 +3722,7 @@ const Dashboard = ({ profile, students, attendance, journals, grades, ctx, setAc
     // --- Rekomendasi berbasis KKTP Kurikulum Merdeka ---
     const rekomendasi = [];
     // Hitung distribusi KKTP seluruh kelas
-    const kktpCount = [0,0,0,0]; // [PerluBimbingan, Berkembang, Cakap, Mahir]
+    const kktpCount = [0,0,0,0]; // [Kurang, Memadai, Baik, Istimewa]
     nilaiList.forEach(v => {
       if (v <= 40) kktpCount[0]++;
       else if (v <= 65) kktpCount[1]++;
@@ -3075,15 +3730,15 @@ const Dashboard = ({ profile, students, attendance, journals, grades, ctx, setAc
       else kktpCount[3]++;
     });
     if (kktpCount[0] > 0)
-      rekomendasi.push({ teks: `${kktpCount[0]} siswa masih Perlu Bimbingan (0–40). Pertimbangkan intervensi intensif.`, warna: 'rose' });
+      rekomendasi.push({ teks: `${kktpCount[0]} siswa masih berkategori Kurang (0–40). Pertimbangkan intervensi intensif.`, warna: 'rose' });
     if (kktpCount[1] > 0)
-      rekomendasi.push({ teks: `${kktpCount[1]} siswa dalam fase Berkembang (41–65). Dorong dengan pembelajaran diferensiasi.`, warna: 'amber' });
+      rekomendasi.push({ teks: `${kktpCount[1]} siswa berkategori Memadai (41–65). Dorong dengan pembelajaran diferensiasi.`, warna: 'amber' });
     if (Object.values(absensiPerSiswa).some(v => v.total > 3))
       rekomendasi.push({ teks: 'Beberapa siswa sering tidak hadir. Koordinasikan dengan orang tua.', warna: 'amber' });
     if (!guruMapelMode && absentToday > 3 && todayAttendance.length > 0)
       rekomendasi.push({ teks: `${absentToday} siswa tidak hadir hari ini. Cek kondisi siswa.`, warna: 'amber' });
     if (kktpCount[2] + kktpCount[3] > 0 && kktpCount[0] === 0 && kktpCount[1] === 0)
-      rekomendasi.push({ teks: `Seluruh siswa sudah Cakap/Mahir. Pertahankan strategi pembelajaran!`, warna: 'emerald' });
+      rekomendasi.push({ teks: `Seluruh siswa sudah Baik/Istimewa. Pertahankan strategi pembelajaran!`, warna: 'emerald' });
     if (rekomendasi.length === 0)
       rekomendasi.push({ teks: 'Kondisi kelas stabil. Terus pantau perkembangan setiap siswa.', warna: 'emerald' });
 
@@ -3223,7 +3878,7 @@ const Dashboard = ({ profile, students, attendance, journals, grades, ctx, setAc
             { id:'grades',     icon:Award,         label:'Nilai',      bg:'#fff7ed', color:'#c2410c', iconBg:'#ffedd5' },
             { id:'statistik',  icon:TrendingUp,    label:'Statistik',  bg:'#f5f3ff', color:'#6d28d9', iconBg:'#ede9fe' },
             { id:'tools',      icon:FolderOpen,    label:'Perangkat',  bg:'#fffbeb', color:'#b45309', iconBg:'#fef3c7' },
-            ...(!guruMapelMode ? [{ id:'bukuinduk', icon:FileText,    label:'Buku Induk', bg:'#fdf2f8', color:'#be185d', iconBg:'#fce7f3' }] : []),
+            ...(!guruMapelMode ? [{ id:'bukuinduk', icon:FileText,    label:'Rapor dan Buku Induk', bg:'#fdf2f8', color:'#be185d', iconBg:'#fce7f3' }] : []),
           ].map(item => (
             <button key={item.id} onClick={() => setActiveTab(item.id)}
               className="flex flex-col items-center gap-2 p-3 rounded-2xl transition-all active:scale-95 hover:shadow-md"
@@ -3272,7 +3927,14 @@ const Dashboard = ({ profile, students, attendance, journals, grades, ctx, setAc
 // STATISTIK VIEW — semua widget analitik
 // ==========================================
 const StatistikView = ({ students, allStudentsByKelas, attendance, grades, journals, ctx, guruMapelMode, mapelGuru }) => {
-  const [kktpInterval, setKktpInterval] = useState([40, 65, 85]);
+  // Interval KKTP disimpan per mata pelajaran (tingkat kesukaran tiap mapel bisa berbeda)
+  const { getIv, saveIv } = useKktpIntervals(ctx.dbId);
+  const MAPEL_STAT = (ctx.loggedInKelas === 'Kelas 5' || ctx.loggedInKelas === 'Kelas 6')
+    ? [...MAPEL_OPTIONS, 'Koding dan Kecerdasan Artifisial']
+    : MAPEL_OPTIONS;
+  const [selMapelIv, setSelMapelIv] = useState(MAPEL_STAT[0]);
+  const mapelIv = guruMapelMode && mapelGuru ? mapelGuru : selMapelIv;
+  const kktpInterval = getIv(mapelIv);
 
   // Guru mapel: load attendance_mapel langsung dari Firestore (semua kelas)
   const [mapelAttendance, setMapelAttendance] = useState([]);
@@ -3318,7 +3980,7 @@ const StatistikView = ({ students, allStudentsByKelas, attendance, grades, journ
   const handleSaveInterval = () => {
     const iv = tempInterval.map(Number);
     if (iv[0] >= iv[1] || iv[1] >= iv[2] || iv.some(v => isNaN(v) || v < 0 || v > 100)) return;
-    setKktpInterval(iv);
+    saveIv(mapelIv, iv);
     setEditInterval(false);
   };
 
@@ -3346,13 +4008,21 @@ const StatistikView = ({ students, allStudentsByKelas, attendance, grades, journ
               {editInterval ? 'Batal' : '✏ Edit'}
             </button>
           </div>
+          {guruMapelMode && mapelGuru ? (
+            <p className="text-[11px] font-bold text-purple-700 bg-purple-50 rounded-lg px-2.5 py-1.5 mb-3">📚 {mapelGuru}</p>
+          ) : (
+            <select value={selMapelIv} onChange={e => { setSelMapelIv(e.target.value); setEditInterval(false); }}
+              className="w-full mb-3 border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-purple-400 bg-white">
+              {MAPEL_STAT.map(m => <option key={m} value={m}>{m}</option>)}
+            </select>
+          )}
           {editInterval ? (
             <div className="space-y-3">
-              <p className="text-[10px] text-slate-400">Atur batas atas tiap kategori (0–100):</p>
+              <p className="text-[10px] text-slate-400">Atur batas atas tiap kategori untuk <b>{mapelIv}</b> (0–100):</p>
               {[
-                { label:'Perlu Bimbingan ≤', idx:0, color:'text-rose-600' },
-                { label:'Berkembang ≤',      idx:1, color:'text-amber-600' },
-                { label:'Cakap ≤',           idx:2, color:'text-blue-600' },
+                { label:'Kurang ≤', idx:0, color:'text-rose-600' },
+                { label:'Memadai ≤',      idx:1, color:'text-amber-600' },
+                { label:'Baik ≤',           idx:2, color:'text-blue-600' },
               ].map(row => (
                 <div key={row.idx} className="flex items-center gap-2">
                   <span className={`text-xs font-bold w-32 ${row.color}`}>{row.label}</span>
@@ -3361,7 +4031,7 @@ const StatistikView = ({ students, allStudentsByKelas, attendance, grades, journ
                     className="w-16 border border-slate-200 rounded-lg px-2 py-1 text-xs text-center font-black outline-none focus:ring-2 focus:ring-purple-400"/>
                 </div>
               ))}
-              <div className="text-[10px] text-slate-400">Mahir: &gt; {tempInterval[2]}</div>
+              <div className="text-[10px] text-slate-400">Istimewa: &gt; {tempInterval[2]}</div>
               <button onClick={handleSaveInterval}
                 className="w-full bg-purple-700 text-white text-xs font-bold py-2 rounded-xl hover:bg-purple-800 transition">
                 Simpan Interval
@@ -3370,10 +4040,10 @@ const StatistikView = ({ students, allStudentsByKelas, attendance, grades, journ
           ) : (
             <div className="space-y-2">
               {[
-                { label:'Perlu Bimbingan', range:`0 – ${kktpInterval[0]}`,                       color:'bg-rose-500',    light:'bg-rose-50 border-rose-100 text-rose-700' },
-                { label:'Berkembang',      range:`${kktpInterval[0]+1} – ${kktpInterval[1]}`,    color:'bg-amber-400',   light:'bg-amber-50 border-amber-100 text-amber-700' },
-                { label:'Cakap',           range:`${kktpInterval[1]+1} – ${kktpInterval[2]}`,    color:'bg-blue-500',    light:'bg-blue-50 border-blue-100 text-blue-700' },
-                { label:'Mahir',           range:`${kktpInterval[2]+1} – 100`,                   color:'bg-emerald-500', light:'bg-emerald-50 border-emerald-100 text-emerald-700' },
+                { label:'Kurang', range:`0 – ${kktpInterval[0]}`,                       color:'bg-rose-500',    light:'bg-rose-50 border-rose-100 text-rose-700' },
+                { label:'Memadai',      range:`${kktpInterval[0]+1} – ${kktpInterval[1]}`,    color:'bg-amber-400',   light:'bg-amber-50 border-amber-100 text-amber-700' },
+                { label:'Baik',           range:`${kktpInterval[1]+1} – ${kktpInterval[2]}`,    color:'bg-blue-500',    light:'bg-blue-50 border-blue-100 text-blue-700' },
+                { label:'Istimewa',           range:`${kktpInterval[2]+1} – 100`,                   color:'bg-emerald-500', light:'bg-emerald-50 border-emerald-100 text-emerald-700' },
               ].map(k => (
                 <div key={k.label} className={`flex items-center justify-between px-3 py-2 rounded-xl border text-xs font-semibold ${k.light}`}>
                   <div className="flex items-center gap-2">
@@ -3388,12 +4058,12 @@ const StatistikView = ({ students, allStudentsByKelas, attendance, grades, journ
         </div>
 
         <div className="lg:col-span-2 bg-white p-5 rounded-2xl border border-slate-100" style={{boxShadow:'0 1px 3px rgba(0,0,0,0.06)'}}>
-          <KKTPChart grades={effectiveGrades} hasGrades={analysis.hasGrades} kktpInterval={kktpInterval} mapelGuru={guruMapelMode ? mapelGuru : null} allStudentsByKelas={guruMapelMode ? allStudentsByKelas : null} />
+          <KKTPChart grades={effectiveGrades} hasGrades={analysis.hasGrades} getIv={getIv} mapelGuru={guruMapelMode ? mapelGuru : null} allStudentsByKelas={guruMapelMode ? allStudentsByKelas : null} />
         </div>
       </div>
 
       {/* KKTP per Siswa */}
-      <KKTPperSiswa students={students} allStudentsByKelas={allStudentsByKelas} grades={effectiveGrades} kktpInterval={kktpInterval} guruMapelMode={guruMapelMode} mapelGuru={mapelGuru} activeTahun={ctx.activeTahun} />
+      <KKTPperSiswa students={students} allStudentsByKelas={allStudentsByKelas} grades={effectiveGrades} getIv={getIv} guruMapelMode={guruMapelMode} mapelGuru={mapelGuru} activeTahun={ctx.activeTahun} />
     </div>
   );
 };
@@ -3401,10 +4071,455 @@ const StatistikView = ({ students, allStudentsByKelas, attendance, grades, journ
 // ==========================================
 // 2. STUDENT COMPONENT
 // ==========================================
+// ==========================================
+// DATA PESERTA DIDIK LENGKAP — konstanta & helper
+// ==========================================
+const AGAMA_OPTIONS = ['Islam', 'Kristen', 'Katolik', 'Hindu', 'Buddha', 'Konghucu', 'Lainnya'];
+const SISWA_BASIC = { nisn: '', nis: '', nama: '', jk: 'L' };
+const SISWA_EXTRA_DEFAULT = {
+  nik: '', panggilan: '', tempatLahir: '', tglLahir: '', agama: 'Islam', kewarganegaraan: 'WNI',
+  anakKe: '', jmlSaudara: '',
+  jalan: '', rt: '', rw: '', dusun: '', desa: '', kecamatan: '', kodePos: '',
+  tinggalBersama: 'Orang Tua', tinggalLainnya: '',
+  namaAyah: '', pendidikanAyah: '', pekerjaanAyah: '',
+  namaIbu: '', pendidikanIbu: '', pekerjaanIbu: '',
+  namaWali: '', pekerjaanWali: '', alamatWali: '',
+  fotoAwal: '', fotoLulus: '',
+  // Bagian D — diisi manual (tidak otomatis, tidak ada di template Excel)
+  tglDiterima: '', diKelas: '', asalPendidikan: '', noSuratPindah: '', tglSuratPindah: '',
+  tglKeluar: '', alasanKeluar: '', tglTamat: '', tglIjazah: '', noIjazah: ''
+};
+const emptySiswaForm = () => ({ ...SISWA_BASIC, ...SISWA_EXTRA_DEFAULT });
+const siswaToForm = (s) => {
+  const f = emptySiswaForm();
+  Object.keys(f).forEach(k => { if (s && s[k] !== undefined && s[k] !== null) f[k] = s[k]; });
+  return f;
+};
+
+// Kolom template Excel: [Judul kolom, key data]
+const SISWA_EXCEL_COLS = [
+  ['Nama', 'nama'], ['NIS', 'nis'], ['NISN', 'nisn'], ['JK', 'jk'],
+  ['NIK', 'nik'], ['Nama Panggilan', 'panggilan'], ['Tempat Lahir', 'tempatLahir'], ['Tanggal Lahir', 'tglLahir'],
+  ['Agama', 'agama'], ['Kewarganegaraan', 'kewarganegaraan'], ['Anak Ke', 'anakKe'], ['Jumlah Saudara', 'jmlSaudara'],
+  ['Jalan', 'jalan'], ['RT', 'rt'], ['RW', 'rw'], ['Dusun', 'dusun'], ['Desa/Kelurahan', 'desa'],
+  ['Kecamatan', 'kecamatan'], ['Kode Pos', 'kodePos'], ['Tinggal Bersama', 'tinggalBersama'],
+  ['Nama Ayah', 'namaAyah'], ['Pendidikan Ayah', 'pendidikanAyah'], ['Pekerjaan Ayah', 'pekerjaanAyah'],
+  ['Nama Ibu', 'namaIbu'], ['Pendidikan Ibu', 'pendidikanIbu'], ['Pekerjaan Ibu', 'pekerjaanIbu'],
+  ['Nama Wali', 'namaWali'], ['Pekerjaan Wali', 'pekerjaanWali'], ['Alamat Wali', 'alamatWali'],
+];
+const normHeader = (h) => String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const SISWA_HEADER_MAP = (() => {
+  const m = {};
+  SISWA_EXCEL_COLS.forEach(([label, key]) => { m[normHeader(label)] = key; });
+  Object.assign(m, {
+    namalengkap: 'nama', jeniskelamin: 'jk', lp: 'jk', tgllahir: 'tglLahir', tanggallahir: 'tglLahir',
+    tempatlahir: 'tempatLahir', kelurahan: 'desa', deskelurahan: 'desa', desa: 'desa',
+    namapanggilan: 'panggilan', anakke: 'anakKe', jumlahsaudara: 'jmlSaudara', jumlahbersaudara: 'jmlSaudara',
+    tinggalbersama: 'tinggalBersama',
+  });
+  return m;
+})();
+
+const pad2 = (n) => String(n).padStart(2, '0');
+// Terima serial Excel, Date, "dd/mm/yyyy", "dd-mm-yyyy", "yyyy-mm-dd" -> "yyyy-mm-dd"
+const parseTglExcel = (v) => {
+  if (v === undefined || v === null || v === '') return '';
+  if (v instanceof Date && !isNaN(v)) return `${v.getFullYear()}-${pad2(v.getMonth() + 1)}-${pad2(v.getDate())}`;
+  if (typeof v === 'number') return new Date(Math.round((v - 25569) * 86400 * 1000)).toISOString().slice(0, 10);
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;
+  m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})$/);
+  if (m) { let y = m[3]; if (y.length === 2) y = (parseInt(y, 10) > 50 ? '19' : '20') + y; return `${y}-${pad2(m[2])}-${pad2(m[1])}`; }
+  return '';
+};
+const fmtTglSlash = (iso) => { const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/); return m ? `${m[3]}/${m[2]}/${m[1]}` : ''; };
+const fmtTglIndo = (iso) => {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '';
+  try { return new Date(iso + 'T00:00:00').toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }); } catch (e) { return iso; }
+};
+
+// Pas foto: dipotong rasio 3:4 dan dikecilkan agar muat di dokumen Firestore
+const resizeFotoToDataUrl = (file, outW = 240, outH = 320, quality = 0.75) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onerror = () => reject(new Error('Gagal membaca file'));
+  reader.onload = () => {
+    const img = new window.Image();
+    img.onerror = () => reject(new Error('File bukan gambar'));
+    img.onload = () => {
+      const target = outW / outH;
+      let sw = img.width, sh = img.height, sx = 0, sy = 0;
+      if (sw / sh > target) { sw = sh * target; sx = (img.width - sw) / 2; }
+      else { sh = sw / target; sy = (img.height - sh) / 2; }
+      const c = document.createElement('canvas');
+      c.width = outW; c.height = outH;
+      const ctx2 = c.getContext('2d');
+      ctx2.fillStyle = '#fff'; ctx2.fillRect(0, 0, outW, outH);
+      ctx2.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+      resolve(c.toDataURL('image/jpeg', quality));
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+});
+
+const WideModal = ({ isOpen, onClose, title, children }) => {
+  if (!isOpen) return null;
+  return (
+    <div className="fixed inset-0 z-[9998] flex items-center justify-center p-3">
+      <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose}></div>
+      <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[92vh] overflow-y-auto animate-fade-in">
+        <div className="flex items-center justify-between p-4 border-b border-slate-100 sticky top-0 bg-white rounded-t-2xl z-10">
+          <h3 className="font-black text-slate-800 text-base">{title}</h3>
+          <button onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition"><X size={20}/></button>
+        </div>
+        <div className="p-4">{children}</div>
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// MODAL: LIHAT / EDIT DATA PESERTA DIDIK LENGKAP
+// ==========================================
+const SiswaLengkapModal = ({ siswa, onClose, ctx, showToast }) => {
+  const [mode, setMode] = useState('view');
+  const [form, setForm] = useState(() => siswaToForm(siswa));
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => { if (mode === 'view') setForm(siswaToForm(siswa)); }, [siswa, mode]);
+
+  const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
+  const inputCls = "w-full bg-slate-50 border border-slate-200 p-2 rounded-lg text-sm outline-none focus:ring-2 focus:ring-purple-500";
+  const d = siswaToForm(siswa);
+
+  const field = (k, label, type = 'text', placeholder = '') => (
+    <div key={k}>
+      <label className="block text-[11px] font-bold text-slate-500 mb-1">{label}</label>
+      <input type={type} value={form[k] || ''} onChange={e => set(k, e.target.value)} placeholder={placeholder} className={inputCls} />
+    </div>
+  );
+  const show = (label, val) => (
+    <div key={label}>
+      <span className="block text-[10px] text-slate-400 font-bold">{label}</span>
+      <span className="text-sm font-semibold text-slate-800 break-words">{val || '-'}</span>
+    </div>
+  );
+  const sec = (title, children, note) => (
+    <div key={title} className="space-y-2">
+      <h4 className="text-xs font-black text-purple-800 bg-purple-50 px-3 py-1.5 rounded-lg">{title}</h4>
+      {note && <p className="text-[11px] text-amber-600 font-semibold">{note}</p>}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{children}</div>
+    </div>
+  );
+
+  const handleFoto = async (k, e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try { set(k, await resizeFotoToDataUrl(f)); }
+    catch (err) { showToast('Gagal memproses foto', 'error'); }
+    e.target.value = '';
+  };
+
+  const handleSave = async () => {
+    if (!form.nama.trim()) return showToast('Nama wajib diisi', 'error');
+    setSaving(true);
+    try {
+      await setDoc(doc(db, 'users', ctx.dbId, 'students', siswa.id), { ...form }, { merge: true });
+      showToast('Data peserta didik berhasil disimpan');
+      setMode('view');
+    } catch (err) { showToast('Gagal menyimpan data', 'error'); }
+    setSaving(false);
+  };
+
+  const tinggalView = d.tinggalBersama === 'Lainnya' ? (d.tinggalLainnya || 'Lainnya') : d.tinggalBersama;
+  const fotoBox = (k, label) => (
+    <div key={k} className="flex items-center gap-3">
+      <div className="w-[60px] h-[80px] border border-slate-300 rounded bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+        {form[k] ? <img src={form[k]} alt={label} className="w-full h-full object-cover" /> : <span className="text-[9px] text-slate-400 text-center leading-tight">Pas Foto<br/>3x4</span>}
+      </div>
+      <div className="space-y-1">
+        <p className="text-[11px] font-bold text-slate-500">{label}</p>
+        {mode === 'edit' && (
+          <div className="flex gap-1.5">
+            <label className="px-2 py-1 bg-purple-50 text-purple-700 rounded-lg text-[11px] font-bold cursor-pointer hover:bg-purple-100">
+              Pilih Foto<input type="file" accept="image/*" className="hidden" onChange={e => handleFoto(k, e)} />
+            </label>
+            {form[k] && <button onClick={() => set(k, '')} className="px-2 py-1 bg-red-50 text-red-500 rounded-lg text-[11px] font-bold hover:bg-red-100">Hapus</button>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  const edit = mode === 'edit';
+  return (
+    <WideModal isOpen={true} onClose={onClose} title={`Data Peserta Didik Lengkap — ${siswa.nama}`}>
+      <div className="space-y-4">
+        {sec('A. KETERANGAN PESERTA DIDIK', edit ? <>
+          {field('nama', '1. Nama Lengkap')}
+          {field('panggilan', '2. Nama Panggilan')}
+          {field('nis', 'NIS / Nomor Induk')}
+          {field('nisn', 'NISN')}
+          {field('nik', '3. NIK')}
+          <div>
+            <label className="block text-[11px] font-bold text-slate-500 mb-1">4. Jenis Kelamin</label>
+            <select value={form.jk} onChange={e => set('jk', e.target.value)} className={inputCls}>
+              <option value="L">Laki-laki</option><option value="P">Perempuan</option>
+            </select>
+          </div>
+          {field('tempatLahir', '5a. Tempat Lahir')}
+          {field('tglLahir', '5b. Tanggal Lahir', 'date')}
+          <div>
+            <label className="block text-[11px] font-bold text-slate-500 mb-1">6. Agama</label>
+            <select value={form.agama} onChange={e => set('agama', e.target.value)} className={inputCls}>
+              {AGAMA_OPTIONS.map(a => <option key={a} value={a}>{a}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold text-slate-500 mb-1">7. Kewarganegaraan</label>
+            <select value={form.kewarganegaraan} onChange={e => set('kewarganegaraan', e.target.value)} className={inputCls}>
+              <option value="WNI">WNI</option><option value="WNA">WNA</option>
+            </select>
+          </div>
+          {field('anakKe', '8. Anak ke-', 'number')}
+          {field('jmlSaudara', 'Jumlah Bersaudara', 'number')}
+        </> : <>
+          {show('Nama Lengkap', d.nama)}{show('Nama Panggilan', d.panggilan)}
+          {show('NIS / Nomor Induk', d.nis)}{show('NISN', d.nisn)}
+          {show('NIK', d.nik)}{show('Jenis Kelamin', d.jk === 'P' ? 'Perempuan' : 'Laki-laki')}
+          {show('Tempat Lahir', d.tempatLahir)}{show('Tanggal Lahir', fmtTglIndo(d.tglLahir))}
+          {show('Agama', d.agama)}{show('Kewarganegaraan', d.kewarganegaraan)}
+          {show('Anak ke- / Jumlah Saudara', (d.anakKe || d.jmlSaudara) ? `Anak ke-${d.anakKe || '…'} dari ${d.jmlSaudara || '…'} bersaudara` : '')}
+        </>)}
+
+        <div className="flex flex-wrap gap-6 px-1">
+          {fotoBox('fotoAwal', 'Pas Foto (Awal Masuk)')}
+          {fotoBox('fotoLulus', 'Pas Foto (Tamat / Lulus)')}
+        </div>
+
+        {sec('B. KETERANGAN TEMPAT TINGGAL', edit ? <>
+          {field('jalan', '9a. Jalan')}
+          <div className="grid grid-cols-2 gap-2">{field('rt', 'RT')}{field('rw', 'RW')}</div>
+          {field('dusun', '9c. Dusun')}
+          {field('desa', '9d. Desa / Kelurahan')}
+          {field('kecamatan', '9e. Kecamatan')}
+          {field('kodePos', '9f. Kode Pos')}
+          <div>
+            <label className="block text-[11px] font-bold text-slate-500 mb-1">10. Tinggal Bersama</label>
+            <select value={form.tinggalBersama} onChange={e => set('tinggalBersama', e.target.value)} className={inputCls}>
+              <option value="Orang Tua">Orang Tua</option><option value="Wali">Wali</option><option value="Lainnya">Lainnya</option>
+            </select>
+          </div>
+          {form.tinggalBersama === 'Lainnya' && field('tinggalLainnya', 'Tinggal bersama (lainnya)')}
+        </> : <>
+          {show('Jalan', d.jalan)}{show('RT / RW', (d.rt || d.rw) ? `RT ${d.rt || '-'} / RW ${d.rw || '-'}` : '')}
+          {show('Dusun', d.dusun)}{show('Desa / Kelurahan', d.desa)}
+          {show('Kecamatan', d.kecamatan)}{show('Kode Pos', d.kodePos)}
+          {show('Tinggal Bersama', tinggalView)}
+        </>)}
+
+        {sec('C. KETERANGAN ORANG TUA / WALI', edit ? <>
+          {field('namaAyah', '11. Nama Ayah Kandung')}{field('pendidikanAyah', '12. Pendidikan Ayah')}
+          {field('pekerjaanAyah', '13. Pekerjaan Ayah')}<div />
+          {field('namaIbu', '14. Nama Ibu Kandung')}{field('pendidikanIbu', '15. Pendidikan Ibu')}
+          {field('pekerjaanIbu', '16. Pekerjaan Ibu')}<div />
+          {field('namaWali', '17. Nama Wali (jika tidak tinggal dg Ortu)')}{field('pekerjaanWali', '18. Pekerjaan Wali')}
+          {field('alamatWali', '19. Alamat Wali')}
+        </> : <>
+          {show('Nama Ayah Kandung', d.namaAyah)}{show('Pendidikan Ayah', d.pendidikanAyah)}
+          {show('Pekerjaan Ayah', d.pekerjaanAyah)}<div />
+          {show('Nama Ibu Kandung', d.namaIbu)}{show('Pendidikan Ibu', d.pendidikanIbu)}
+          {show('Pekerjaan Ibu', d.pekerjaanIbu)}<div />
+          {show('Nama Wali', d.namaWali)}{show('Pekerjaan Wali', d.pekerjaanWali)}
+          {show('Alamat Wali', d.alamatWali)}
+        </>)}
+
+        {sec('D. PERKEMBANGAN PENDIDIKAN & MUTASI / KELULUSAN', edit ? <>
+          {field('tglDiterima', '20. Diterima di Sekolah Ini — Tanggal', 'date')}
+          {field('diKelas', '20. Diterima di Kelas')}
+          {field('asalPendidikan', '21. Asal Pendidikan (TK / PAUD / SD)')}
+          {field('noSuratPindah', '22. Nomor Surat Pindah')}
+          {field('tglSuratPindah', '23. Tanggal Surat Pindah', 'date')}
+          {field('tglKeluar', '24a. Meninggalkan Sekolah — Tanggal', 'date')}
+          {field('alasanKeluar', '24b. Alasan')}
+          {field('tglTamat', '25. Tamat Belajar / Lulus — Tanggal', 'date')}
+          {field('tglIjazah', '26. Tanggal Ijazah', 'date')}
+          {field('noIjazah', '27. Nomor Seri Ijazah')}
+        </> : <>
+          {show('Diterima di Sekolah Ini (Tanggal)', fmtTglIndo(d.tglDiterima))}{show('Diterima di Kelas', d.diKelas)}
+          {show('Asal Pendidikan', d.asalPendidikan)}{show('Nomor Surat Pindah', d.noSuratPindah)}
+          {show('Tanggal Surat Pindah', fmtTglIndo(d.tglSuratPindah))}{show('Meninggalkan Sekolah (Tanggal)', fmtTglIndo(d.tglKeluar))}
+          {show('Alasan', d.alasanKeluar)}{show('Tamat / Lulus (Tanggal)', fmtTglIndo(d.tglTamat))}
+          {show('Tanggal Ijazah', fmtTglIndo(d.tglIjazah))}{show('Nomor Seri Ijazah', d.noIjazah)}
+        </>, 'Bagian ini diisi manual — tidak terisi otomatis dari data lain.')}
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          {edit ? (
+            <>
+              <button onClick={() => setMode('view')} className="px-4 py-2 border border-slate-200 rounded-xl font-bold text-slate-600 hover:bg-slate-50 text-sm">Batal</button>
+              <button onClick={handleSave} disabled={saving} className="px-5 py-2 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 text-sm disabled:opacity-60">{saving ? 'Menyimpan...' : 'Simpan Data Lengkap'}</button>
+            </>
+          ) : (
+            <>
+              <button onClick={onClose} className="px-4 py-2 border border-slate-200 rounded-xl font-bold text-slate-600 hover:bg-slate-50 text-sm">Tutup</button>
+              <button onClick={() => setMode('edit')} className="px-5 py-2 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 text-sm flex items-center gap-1.5"><Edit2 size={14}/> Edit Data Lengkap</button>
+            </>
+          )}
+        </div>
+      </div>
+    </WideModal>
+  );
+};
+
+// ==========================================
+// DIALOG: AMBIL DATA SISWA TAHUN AJARAN SEBELUMNYA (kelas 2–6)
+// Hanya data diri yang disalin. Nilai, absensi, jurnal, dan keputusan TIDAK ikut.
+// ==========================================
+const prevTahunOf = (t) => {
+  const m = String(t || '').match(/^(\d{4})\/(\d{4})$/);
+  return m ? `${parseInt(m[1], 10) - 1}/${parseInt(m[2], 10) - 1}` : '';
+};
+const keputusanKeyOf = (t) => String(t || '').replace(/[^a-zA-Z0-9]/g, '_');
+
+const SalinSiswaModal = ({ students, ctx, showToast, onClose }) => {
+  const kelasNo = parseInt(String(ctx.loggedInKelas).replace(/\D/g, ''), 10) || 0;
+  const prevTahun = prevTahunOf(ctx.activeTahun);
+  const prevKey = keputusanKeyOf(prevTahun);
+  const [loading, setLoading] = useState(true);
+  const [naikList, setNaikList] = useState([]);     // siswa Kelas N-1 tahun lalu
+  const [tinggalList, setTinggalList] = useState([]); // siswa Kelas N tahun lalu (kandidat tinggal kelas)
+  const [pilih, setPilih] = useState({});
+  const [saving, setSaving] = useState(false);
+
+  const norm = (v) => String(v || '').trim().toLowerCase();
+  const sudahAda = (s) => students.some(x =>
+    (norm(s.nisn) && norm(x.nisn) === norm(s.nisn)) ||
+    (norm(s.nis) && norm(x.nis) === norm(s.nis)) ||
+    (!norm(s.nisn) && !norm(s.nis) && norm(x.nama) === norm(s.nama)));
+
+  useEffect(() => {
+    let batal = false;
+    (async () => {
+      try {
+        const ambil = async (dbId) => {
+          const snap = await getDocs(query(collection(db, 'users', dbId, 'students'), where('tahun', '==', prevTahun)));
+          return snap.docs.map(d => ({ id: d.id, ...d.data() }))
+            .filter(s => s.tahun === prevTahun)
+            .sort((a, b) => String(a.nama || '').localeCompare(String(b.nama || '')));
+        };
+        const naik = kelasNo >= 2 ? await ambil(dbIdOf(`Kelas ${kelasNo - 1}`)) : [];
+        const tinggal = await ambil(ctx.dbId);
+        if (batal) return;
+        setNaikList(naik); setTinggalList(tinggal);
+        const awal = {};
+        naik.forEach(s => { awal['n_' + s.id] = !sudahAda(s) && (s.keputusan || {})[prevKey] !== 'tinggal'; });
+        tinggal.forEach(s => { awal['t_' + s.id] = !sudahAda(s) && (s.keputusan || {})[prevKey] === 'tinggal'; });
+        setPilih(awal);
+      } catch (err) { showToast('Gagal membaca data tahun sebelumnya', 'error'); }
+      if (!batal) setLoading(false);
+    })();
+    return () => { batal = true; };
+  }, []);
+
+  const toggle = (k) => setPilih(p => ({ ...p, [k]: !p[k] }));
+  const setSemua = (prefix, list, val) => setPilih(p => {
+    const n = { ...p };
+    list.forEach(s => { if (!sudahAda(s)) n[prefix + s.id] = val; });
+    return n;
+  });
+  const jumlahDipilih = Object.keys(pilih).filter(k => pilih[k]).length;
+
+  const handleSalin = async () => {
+    const terpilih = [
+      ...naikList.filter(s => pilih['n_' + s.id]),
+      ...tinggalList.filter(s => pilih['t_' + s.id]),
+    ];
+    if (!terpilih.length) return showToast('Belum ada siswa yang dicentang', 'error');
+    setSaving(true);
+    try {
+      let n = 0;
+      for (const s of terpilih) {
+        if (sudahAda(s)) continue;
+        const { id, keputusan, ...data } = s;
+        await setDoc(doc(db, 'users', ctx.dbId, 'students', generateId()), { ...data, kelas: ctx.loggedInKelas, tahun: ctx.activeTahun });
+        n++;
+      }
+      showToast(`${n} siswa disalin ke ${ctx.loggedInKelas} ${ctx.activeTahun}`);
+      onClose();
+    } catch (err) { showToast('Gagal menyalin data siswa', 'error'); }
+    setSaving(false);
+  };
+
+  const baris = (prefix, s, catatan) => {
+    const ada = sudahAda(s);
+    return (
+      <label key={prefix + s.id} className={`flex items-center gap-3 p-2 rounded-lg border text-xs ${ada ? 'bg-slate-50 border-slate-100 opacity-60' : pilih[prefix + s.id] ? 'bg-purple-50 border-purple-200 cursor-pointer' : 'bg-white border-slate-100 cursor-pointer hover:bg-slate-50'}`}>
+        <input type="checkbox" disabled={ada} checked={!!pilih[prefix + s.id]} onChange={() => toggle(prefix + s.id)} className="w-4 h-4 accent-purple-700" />
+        <div className="flex-1 min-w-0">
+          <p className="font-bold text-slate-800 truncate">{s.nama}</p>
+          <p className="text-[10px] text-slate-400">NIS/NISN: {s.nis || '-'} / {s.nisn || '-'} · {s.jk === 'P' ? 'P' : 'L'}</p>
+        </div>
+        {ada && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 text-slate-500">Sudah ada</span>}
+        {!ada && catatan && catatan(s)}
+      </label>
+    );
+  };
+  const tandaTinggal = (s) => (s.keputusan || {})[prevKey] === 'tinggal'
+    ? <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">Tinggal kelas</span> : null;
+
+  const bagian = (judul, ket, prefix, list, catatan) => (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h4 className="text-xs font-black text-purple-800">{judul}</h4>
+          <p className="text-[11px] text-slate-500">{ket}</p>
+        </div>
+        {list.length > 0 && (
+          <div className="flex gap-1.5">
+            <button onClick={() => setSemua(prefix, list, true)} className="px-2 py-1 text-[11px] font-bold rounded-lg bg-purple-50 text-purple-700 hover:bg-purple-100">Centang semua</button>
+            <button onClick={() => setSemua(prefix, list, false)} className="px-2 py-1 text-[11px] font-bold rounded-lg bg-slate-100 text-slate-500 hover:bg-slate-200">Kosongkan</button>
+          </div>
+        )}
+      </div>
+      {list.length === 0
+        ? <p className="text-center text-xs text-slate-400 py-4 border border-dashed border-slate-200 rounded-lg">Tidak ada data.</p>
+        : <div className="space-y-1.5">{list.map(s => baris(prefix, s, catatan))}</div>}
+    </div>
+  );
+
+  return (
+    <WideModal isOpen={true} onClose={onClose} title={`Ambil Data Siswa Tahun ${prevTahun}`}>
+      <div className="space-y-4">
+        <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-100 rounded-lg p-2.5">
+          Centang siswa yang akan disalin ke <b>{ctx.loggedInKelas}</b> tahun <b>{ctx.activeTahun}</b>. Hanya data diri (identitas, orang tua, foto) yang disalin — <b>nilai, absensi, jurnal, dan keputusan kenaikan tidak ikut</b>. Data tahun lalu tetap tersimpan. Siswa yang sudah ada tidak akan dobel.
+        </p>
+        {loading ? (
+          <p className="text-center text-sm text-slate-400 py-8">Memuat data tahun sebelumnya...</p>
+        ) : (
+          <>
+            {kelasNo >= 2 && bagian(`A. Naik dari Kelas ${kelasNo - 1} (${prevTahun})`, 'Hilangkan centang bagi siswa yang tidak naik kelas.', 'n_', naikList, tandaTinggal)}
+            {bagian(`B. Tinggal di ${ctx.loggedInKelas} (${prevTahun})`, 'Centang siswa yang mengulang di kelas ini. Siswa yang ditandai "Tinggal" di Buku Induk otomatis tercentang.', 't_', tinggalList, tandaTinggal)}
+          </>
+        )}
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <button onClick={onClose} className="px-4 py-2 border border-slate-200 rounded-xl font-bold text-slate-600 hover:bg-slate-50 text-sm">Batal</button>
+          <button onClick={handleSalin} disabled={saving || loading || !jumlahDipilih} className="px-5 py-2 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 text-sm disabled:opacity-50">
+            {saving ? 'Menyalin...' : `Salin ${jumlahDipilih} Siswa Terpilih`}
+          </button>
+        </div>
+      </div>
+    </WideModal>
+  );
+};
+
 const StudentSection = ({ students, ctx, showToast }) => {
-  const [formData, setFormData] = useState({ nisn: '', nis: '', nama: '', jk: 'L' });
+  const [formData, setFormData] = useState({ ...SISWA_BASIC });
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState(null);
+  const [lengkapId, setLengkapId] = useState(null);
+  const [showSalin, setShowSalin] = useState(false);
+  const kelasNoSiswa = parseInt(String(ctx.loggedInKelas).replace(/\D/g, ''), 10) || 0;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -3418,7 +4533,7 @@ const StudentSection = ({ students, ctx, showToast }) => {
       await setDoc(doc(db, 'users', ctx.dbId, 'students', newId), newStudent);
       showToast("Data siswa berhasil ditambahkan");
     }
-    setFormData({ nisn: '', nis: '', nama: '', jk: 'L' });
+    setFormData({ ...SISWA_BASIC });
     setEditingId(null);
     setShowModal(false);
   };
@@ -3432,7 +4547,7 @@ const StudentSection = ({ students, ctx, showToast }) => {
   const handleCloseModal = () => {
     setShowModal(false);
     setEditingId(null);
-    setFormData({ nisn: '', nis: '', nama: '', jk: 'L' });
+    setFormData({ ...SISWA_BASIC });
   };
 
   const handleDelete = async (id) => {
@@ -3440,9 +4555,11 @@ const StudentSection = ({ students, ctx, showToast }) => {
     showToast("Data siswa dihapus");
   };
 
+  // Import Excel: template lama (4 kolom) maupun template lengkap. Jika NISN/NIS sudah ada -> data diperbarui.
   const handleImportExcel = async (e) => {
     const file = e.target.files[0];
-    if(!file) return;
+    const inputEl = e.target;
+    if (!file) return;
     try {
       const XLSX = await loadXLSX();
       const reader = new FileReader();
@@ -3450,27 +4567,44 @@ const StudentSection = ({ students, ctx, showToast }) => {
         try {
           const wb = XLSX.read(evt.target.result, { type: 'binary' });
           const ws = wb.Sheets[wb.SheetNames[0]];
-          const data = XLSX.utils.sheet_to_json(ws);
-          
+          const data = XLSX.utils.sheet_to_json(ws, { defval: '' });
           if (data.length === 0) return showToast("File Excel kosong", "error");
 
-          let count = 0;
+          const known = students.map(s => ({ id: s.id, nis: String(s.nis || '').trim(), nisn: String(s.nisn || '').trim() }));
+          let added = 0, updated = 0;
           for (const row of data) {
-            const newId = generateId();
-            const newStudent = {
-              nisn: (row['NISN'] || '').toString(),
-              nis: (row['NIS'] || '').toString(),
-              nama: (row['Nama'] || '').toString(),
-              jk: (row['JK'] || 'L').toString().toUpperCase().charAt(0),
-              kelas: ctx.loggedInKelas,
-              tahun: ctx.activeTahun
-            };
-            if(newStudent.nama) {
-               await setDoc(doc(db, 'users', ctx.dbId, 'students', newId), newStudent);
-               count++;
+            const rec = {};
+            Object.keys(row).forEach(h => {
+              const key = SISWA_HEADER_MAP[normHeader(h)];
+              if (!key) return;
+              let v = row[h];
+              if (key === 'tglLahir') v = parseTglExcel(v);
+              else if (typeof v === 'number') v = String(Math.round(v));
+              else v = String(v ?? '').trim();
+              if (v === '') return;
+              if (key === 'jk') v = v.toUpperCase().charAt(0) === 'P' ? 'P' : 'L';
+              if (key === 'kewarganegaraan') v = v.toUpperCase();
+              if (key === 'tinggalBersama') {
+                const low = v.toLowerCase();
+                if (low.includes('orang')) v = 'Orang Tua';
+                else if (low === 'wali') v = 'Wali';
+                else { rec.tinggalLainnya = v; v = 'Lainnya'; }
+              }
+              rec[key] = v;
+            });
+            if (!rec.nama) continue;
+            const match = known.find(k => (rec.nisn && k.nisn && k.nisn === rec.nisn) || (rec.nis && k.nis && k.nis === rec.nis));
+            if (match) {
+              await setDoc(doc(db, 'users', ctx.dbId, 'students', match.id), rec, { merge: true });
+              updated++;
+            } else {
+              const newId = generateId();
+              await setDoc(doc(db, 'users', ctx.dbId, 'students', newId), { nisn: '', nis: '', jk: 'L', ...rec, kelas: ctx.loggedInKelas, tahun: ctx.activeTahun });
+              known.push({ id: newId, nis: rec.nis || '', nisn: rec.nisn || '' });
+              added++;
             }
           }
-          showToast(`${count} siswa berhasil diimport ke ${ctx.loggedInKelas}!`);
+          showToast(`${added} siswa ditambahkan, ${updated} diperbarui di ${ctx.loggedInKelas}`);
         } catch (err) {
           showToast("Format file Excel tidak sesuai", "error");
         }
@@ -3479,43 +4613,64 @@ const StudentSection = ({ students, ctx, showToast }) => {
     } catch (err) {
       showToast("Gagal memuat library Excel", "error");
     }
-    e.target.value = null;
+    inputEl.value = null;
   };
 
   const handleDownloadTemplateSiswa = async () => {
     try {
       const XLSX = await loadXLSX();
-      const ws = XLSX.utils.aoa_to_sheet([
-        ['Nama', 'NIS', 'NISN', 'JK'],
-        ['Contoh Nama Siswa', '1234', '9876543210', 'L'],
-        ['Contoh Nama Siswi', '1235', '9876543211', 'P'],
+      const headers = SISWA_EXCEL_COLS.map(c => c[0]);
+      const ex1 = { nama: 'Contoh Nama Siswa', nis: '1234', nisn: '9876543210', jk: 'L', nik: '3528010101150001', panggilan: 'Contoh', tempatLahir: 'Kota Contoh', tglLahir: '15/03/2015', agama: 'Islam', kewarganegaraan: 'WNI', anakKe: '1', jmlSaudara: '3', jalan: 'Jl. Contoh No. 1', rt: '01', rw: '02', dusun: 'Dusun Contoh', desa: 'Desa Contoh', kecamatan: 'Kecamatan Contoh', kodePos: '60111', tinggalBersama: 'Orang Tua', namaAyah: 'Nama Ayah', pendidikanAyah: 'SMA', pekerjaanAyah: 'Petani', namaIbu: 'Nama Ibu', pendidikanIbu: 'SMP', pekerjaanIbu: 'Ibu Rumah Tangga', namaWali: '', pekerjaanWali: '', alamatWali: '' };
+      const ex2 = { ...ex1, nama: 'Contoh Nama Siswi', nis: '1235', nisn: '9876543211', jk: 'P', nik: '3528010101150002', panggilan: 'Contoh', tglLahir: '20/07/2015', anakKe: '2' };
+      const toRow = (o) => SISWA_EXCEL_COLS.map(c => o[c[1]] || '');
+      const ws = XLSX.utils.aoa_to_sheet([headers, toRow(ex1), toRow(ex2)]);
+      ws['!cols'] = SISWA_EXCEL_COLS.map(c => ({ wch: Math.max(12, c[0].length + 4) }));
+      ws['!cols'][0] = { wch: 30 };
+      const info = XLSX.utils.aoa_to_sheet([
+        ['PETUNJUK PENGISIAN'],
+        ['1. Hanya kolom Nama yang wajib diisi. Kolom lain boleh dikosongkan.'],
+        ['2. JK diisi L atau P.'],
+        ['3. Tanggal Lahir ditulis dd/mm/yyyy, contoh 15/03/2015.'],
+        ['4. NIK, NIS, NISN, RT/RW, Kode Pos: format kolom Teks agar angka nol di depan dan 16 digit NIK tidak berubah.'],
+        ['5. Tinggal Bersama diisi: Orang Tua / Wali / atau tulis keterangan lain.'],
+        ['6. Jika NISN atau NIS sudah ada di aplikasi, datanya diperbarui (tidak dobel).'],
+        ['7. Bagian Perkembangan & Mutasi (diterima, pindah, ijazah) dan pas foto diisi manual di aplikasi.'],
       ]);
-      ws['!cols'] = [{wch:30},{wch:12},{wch:14},{wch:5}];
+      info['!cols'] = [{ wch: 110 }];
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Template Siswa');
+      XLSX.utils.book_append_sheet(wb, info, 'Petunjuk');
       XLSX.writeFile(wb, 'Template_Data_Siswa.xlsx');
-    } catch(err) { showToast("Gagal membuat template", "error"); }
+    } catch (err) { showToast("Gagal membuat template", "error"); }
   };
 
   const handleDownloadDataSiswa = async () => {
     if (students.length === 0) return showToast("Belum ada data siswa", "error");
     try {
       const XLSX = await loadXLSX();
-      const data = [
-        ['Nama', 'NIS', 'NISN', 'JK'],
-        ...students.map(s => [s.nama, s.nis || '', s.nisn || '', s.jk])
-      ];
+      const valOf = (s, key) => {
+        if (key === 'tglLahir') return fmtTglSlash(s.tglLahir);
+        if (key === 'tinggalBersama') return s.tinggalBersama === 'Lainnya' ? (s.tinggalLainnya || 'Lainnya') : (s.tinggalBersama || '');
+        return s[key] === undefined || s[key] === null ? '' : String(s[key]);
+      };
+      const data = [SISWA_EXCEL_COLS.map(c => c[0]), ...students.map(s => SISWA_EXCEL_COLS.map(c => valOf(s, c[1])))];
       const ws = XLSX.utils.aoa_to_sheet(data);
-      ws['!cols'] = [{wch:30},{wch:12},{wch:14},{wch:5}];
+      ws['!cols'] = SISWA_EXCEL_COLS.map(c => ({ wch: Math.max(12, c[0].length + 4) }));
+      ws['!cols'][0] = { wch: 30 };
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Data Siswa');
-      XLSX.writeFile(wb, `Data_Siswa_${ctx.loggedInKelas.replace(' ','_')}_${ctx.activeTahun.replace('/','_')}.xlsx`);
+      XLSX.writeFile(wb, `Data_Siswa_${ctx.loggedInKelas.replace(' ', '_')}_${ctx.activeTahun.replace('/', '_')}.xlsx`);
       showToast("Data siswa berhasil diunduh!", "success");
-    } catch(err) { showToast("Gagal mengunduh data", "error"); }
+    } catch (err) { showToast("Gagal mengunduh data", "error"); }
   };
+
+  const lengkapSiswa = lengkapId ? students.find(s => s.id === lengkapId) : null;
 
   return (
     <div className="max-w-6xl mx-auto space-y-6 animate-fade-in">
+      {lengkapSiswa && <SiswaLengkapModal siswa={lengkapSiswa} onClose={() => setLengkapId(null)} ctx={ctx} showToast={showToast} />}
+      {showSalin && <SalinSiswaModal students={students} ctx={ctx} showToast={showToast} onClose={() => setShowSalin(false)} />}
+
       <Modal isOpen={showModal} onClose={handleCloseModal} title={editingId ? "Edit Data Siswa" : "Tambah Siswa Baru"}>
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
@@ -3540,6 +4695,7 @@ const StudentSection = ({ students, ctx, showToast }) => {
             </select>
           </div>
           <button type="submit" className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition">{editingId ? "Simpan Perubahan" : "Simpan Siswa"}</button>
+          <p className="text-[11px] text-slate-400 text-center">Identitas lengkap (NIK, alamat, orang tua, dll.) diisi lewat tombol “Lengkap” di daftar siswa.</p>
         </form>
       </Modal>
 
@@ -3559,6 +4715,14 @@ const StudentSection = ({ students, ctx, showToast }) => {
             <Upload size={13} /> Import XLSX
             <input type="file" accept=".xlsx, .xls" className="hidden" onChange={handleImportExcel} />
           </label>
+          <button onClick={handleDownloadDataSiswa} className="flex items-center gap-1.5 bg-white/20 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold transition hover:bg-white/30 text-xs">
+            <Download size={13} /> Unduh Data
+          </button>
+          {kelasNoSiswa >= 2 && (
+            <button onClick={() => setShowSalin(true)} className="flex items-center gap-1.5 bg-amber-400 text-amber-950 px-3 py-1.5 rounded-xl font-bold transition hover:bg-amber-300 text-xs shadow-sm">
+              <Users size={13} /> Ambil Siswa Tahun Lalu
+            </button>
+          )}
         </div>
       </div>
 
@@ -3588,6 +4752,7 @@ const StudentSection = ({ students, ctx, showToast }) => {
                     </td>
                     <td className="p-2 text-center">
                       <div className="flex items-center justify-center gap-1">
+                        <button onClick={() => setLengkapId(s.id)} title="Lihat Data Peserta Didik Lengkap" className="flex items-center gap-1 px-2 py-1 text-purple-700 bg-purple-50 hover:bg-purple-100 rounded-lg transition text-[10px] font-bold"><Eye size={12}/> Lengkap</button>
                         <button onClick={() => handleEdit(s)} className="p-1 text-amber-500 hover:bg-amber-50 rounded-lg transition"><Edit2 size={13}/></button>
                         <button onClick={() => handleDelete(s.id)} className="p-1 text-red-400 hover:bg-red-50 rounded-lg transition"><Trash2 size={13}/></button>
                       </div>
@@ -3610,6 +4775,7 @@ const AttendanceSection = ({ students, attendance, ctx, showToast, settings, pro
   const [date, setDate] = useState(getTodayDate());
   const [exportMonth, setExportMonth] = useState(getTodayDate().substring(5, 7));
   const [exportYear, setExportYear] = useState(getTodayDate().substring(0, 4));
+  const [showRekap, setShowRekap] = useState(false);
 
   const handleStatusChange = async (siswaId, status) => {
     const existing = attendance.find(a => a.siswaId === siswaId && a.tanggal === date);
@@ -3843,45 +5009,47 @@ const AttendanceSection = ({ students, attendance, ctx, showToast, settings, pro
 
   return (
     <div className="max-w-5xl mx-auto space-y-4 animate-fade-in">
-      {/* Header gradient — semua kontrol ada di sini */}
+      {/* Header gradient — tanggal presensi + download rekap */}
       <div className="rounded-2xl p-3 md:p-4 flex flex-col gap-3" style={{background:'linear-gradient(135deg,#5b21b6 0%,#6d28d9 55%,#4338ca 100%)'}}>
-        {/* Baris 1: Judul + Tombol aksi utama */}
+        {/* Baris 1: Judul + tanggal presensi */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
           <div>
             <h2 className="text-base font-black text-white">Presensi {ctx.loggedInKelas}</h2>
             <p className="text-purple-200 text-xs mt-0.5">Kehadiran harian · {ctx.activeSemester}</p>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
-            <button onClick={handleHadirSemua} className="flex items-center gap-1 bg-emerald-400 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-emerald-500 transition shadow-sm">
-              <CheckSquare size={12}/> Hadir Semua
-            </button>
-            <button onClick={handleBatalHadirSemua} className="flex items-center gap-1 bg-white/20 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-white/30 transition">
-              <X size={12}/> Batalkan
-            </button>
+            <span className="text-xs font-bold text-purple-100">📅 Tanggal Presensi</span>
+            <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={{colorScheme:'dark'}}
+              className="bg-white/20 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold text-xs outline-none focus:ring-2 focus:ring-white/60" />
           </div>
         </div>
-        {/* Baris 2: Export controls */}
+        {/* Baris 2: Download rekap (pilihan bulan/tahun/format ada di jendela) */}
         <div className="flex items-center gap-1.5 flex-wrap">
-          <select value={exportMonth} onChange={(e) => setExportMonth(e.target.value)} className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {Array.from({length: 12}, (_, i) => { const m=(i+1).toString().padStart(2,'0'); return <option key={m} value={m} style={{background:'#5b21b6'}}>{new Date(2000,i,1).toLocaleString('id-ID',{month:'long'})}</option>; })}
-          </select>
-          <select value={exportYear} onChange={(e) => setExportYear(e.target.value)} className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {[2025,2026,2027,2028,2029,2030,2031].map(y => <option key={y} value={y} style={{background:'#5b21b6'}}>{y}</option>)}
-          </select>
-          <button onClick={handleExport} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">
-            <Download size={12}/> PDF
-          </button>
-          <button onClick={handleExportSemester} className="flex items-center gap-1 bg-white/20 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-white/30 transition">
-            <Download size={12}/> XLSX
+          <button onClick={() => setShowRekap(true)} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">
+            <Download size={12}/> Download Rekap
           </button>
         </div>
+        <RekapDownloadModal
+          isOpen={showRekap} onClose={() => setShowRekap(false)}
+          title="Download Rekap Presensi"
+          month={exportMonth} setMonth={setExportMonth}
+          year={exportYear} setYear={setExportYear}
+          onPdf={handleExport} onXlsx={handleExportSemester}
+          note={`PDF mengikuti bulan & tahun yang dipilih. XLSX berisi rekap satu semester (${ctx.activeSemester} ${ctx.activeTahun}).`}
+        />
       </div>
 
-      {/* Pengaturan tanggal — di luar header, baris sendiri */}
+      {/* Presensi cepat: Hadir Semua / Batalkan */}
       <div className="bg-white rounded-2xl px-4 py-2.5 border border-purple-100 flex items-center justify-between shadow-sm">
-        <p className="text-xs font-bold text-slate-500">📅 Tanggal Presensi</p>
-        <input type="date" value={date} onChange={(e) => setDate(e.target.value)}
-          className="bg-purple-50 border border-purple-200 text-purple-900 px-3 py-1.5 rounded-xl font-bold text-xs outline-none focus:ring-2 focus:ring-purple-400" />
+        <p className="text-xs font-bold text-slate-500">✅ Presensi Cepat</p>
+        <div className="flex items-center gap-1.5">
+          <button onClick={handleHadirSemua} className="flex items-center gap-1 bg-emerald-500 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-emerald-600 transition shadow-sm">
+            <CheckSquare size={12}/> Hadir Semua
+          </button>
+          <button onClick={handleBatalHadirSemua} className="flex items-center gap-1 bg-slate-100 border border-slate-200 text-slate-600 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-slate-200 transition">
+            <X size={12}/> Batalkan
+          </button>
+        </div>
       </div>
 
       {/* Banner status kalender */}
@@ -4035,6 +5203,7 @@ const JournalSection = ({ journals, attendance, students, ctx, showToast, settin
   const [formData, setFormData] = useState({ tanggal: getTodayDate(), mapel: MAPEL_OPTIONS[0], tujuanPembelajaran: '', materi: '', kegiatan: '', catatan: '' });
   const [exportMonth, setExportMonth] = useState(getTodayDate().substring(5, 7));
   const [exportYear, setExportYear] = useState(getTodayDate().substring(0, 4));
+  const [showRekap, setShowRekap] = useState(false);
   const [showModal, setShowModal] = useState(false);
 
   // Koding dan Kecerdasan Artifisial hanya untuk guru kelas 5 dan kelas 6
@@ -4312,19 +5481,16 @@ const JournalSection = ({ journals, attendance, students, ctx, showToast, settin
           <button onClick={() => setShowModal(true)} className="flex items-center gap-1.5 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">
             <Edit2 size={13}/> + Tambah Jurnal
           </button>
-          <select value={exportMonth} onChange={(e) => setExportMonth(e.target.value)} className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {Array.from({length: 12}, (_, i) => {
-              const m = (i + 1).toString().padStart(2, '0');
-              const name = new Date(2000, i, 1).toLocaleString('id-ID', { month: 'long' });
-              return <option key={m} value={m} style={{background:'#5b21b6'}}>{name}</option>;
-            })}
-          </select>
-          <select value={exportYear} onChange={(e) => setExportYear(e.target.value)} className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {[2025,2026,2027,2028,2029,2030,2031].map(y => <option key={y} value={y} style={{background:'#5b21b6'}}>{y}</option>)}
-          </select>
-          <button onClick={handleExportJournal} className="flex items-center gap-1.5 text-xs text-white font-bold bg-white/20 border border-white/30 px-3 py-1.5 rounded-xl hover:bg-white/30 transition">
-            <Download size={13} /> PDF
+          <button onClick={() => setShowRekap(true)} className="flex items-center gap-1.5 text-xs text-white font-bold bg-white/20 border border-white/30 px-3 py-1.5 rounded-xl hover:bg-white/30 transition">
+            <Download size={13} /> Download Rekap
           </button>
+          <RekapDownloadModal
+            isOpen={showRekap} onClose={() => setShowRekap(false)}
+            title="Download Rekap Jurnal Mengajar"
+            month={exportMonth} setMonth={setExportMonth}
+            year={exportYear} setYear={setExportYear}
+            onPdf={handleExportJournal}
+          />
         </div>
       </div>
 
@@ -5005,7 +6171,897 @@ const generateDeskripsiFormatif = (tpList, nilaiPerTP) => {
   return parts.join(' ');
 };
 
-const GradesSection = ({ students, grades, attendance, ctx, showToast }) => {
+// ==========================================
+// PENILAIAN TP — helper & komponen bersama
+// (dipakai Guru Kelas dan Guru Mapel)
+// ==========================================
+const parseNilaiTP = (v) => {
+  if (v === undefined || v === null) return null;
+  const n = parseFloat(String(v).trim().replace(',', '.'));
+  return (isFinite(n) && n >= 0 && n <= 100) ? n : null;
+};
+
+const labelTP = (tp, i) => ((tp && tp.kode && String(tp.kode).trim()) ? String(tp.kode).trim() : `TP${i + 1}`);
+
+// Nilai akhir (dipakai di semua tempat agar konsisten).
+// Fleksibel:
+//   • Sumatif (S) dan SAS terisi dua-duanya -> rata-rata S × bobot S + SAS × bobot SAS
+//   • Hanya Sumatif terisi                   -> 100% rata-rata Sumatif
+//   • Hanya SAS terisi                       -> 100% SAS
+// Nilai TP tidak memengaruhi nilai akhir (hanya untuk deskripsi rapor).
+const hitungNilaiAkhirNS = (g, ns) => {
+  g = g || {};
+  const jumlahS = (ns && ns.jumlahS) ?? 4;
+  const bobotS = (ns && ns.bobotS) ?? 70;
+  const bobotSAS = (ns && ns.bobotSAS) ?? 30;
+  let sum = 0, cnt = 0;
+  for (let n = 1; n <= jumlahS; n++) {
+    const v = parseFloat(g[`s${n}`]);
+    if (!isNaN(v)) { sum += v; cnt++; }
+  }
+  const avgS = cnt > 0 ? sum / cnt : 0;
+  const sasRaw = parseFloat(g.sas ?? g.akhir);
+  const sas = isNaN(sasRaw) ? 0 : sasRaw;
+  const adaS = cnt > 0 && avgS > 0;
+  const adaSAS = sas > 0;
+  if (!adaS && !adaSAS) return null;
+  if (!adaSAS) return Math.round(avgS);
+  if (!adaS) return Math.round(sas);
+  return Math.round(avgS * (bobotS / 100) + sas * (bobotSAS / 100));
+};
+
+// Interval KKTP per mata pelajaran (disimpan di Firestore: users/{dbId}/data/kktpInterval)
+// Format: [batas Kurang, batas Memadai, batas Baik] — Istimewa = di atas batas Baik.
+const KKTP_DEFAULT = [40, 65, 85];
+const useKktpIntervals = (dbId) => {
+  const [map, setMap] = React.useState({});
+  React.useEffect(() => {
+    if (!dbId) return;
+    const unsub = onSnapshot(doc(db, 'users', dbId, 'data', 'kktpInterval'), snap => {
+      setMap(snap.exists() ? (snap.data().intervals || {}) : {});
+    });
+    return () => unsub();
+  }, [dbId]);
+  const getIv = React.useCallback((mapel) => {
+    const v = map[mapel];
+    return (Array.isArray(v) && v.length === 3 && v.every(x => !isNaN(Number(x)))) ? v.map(Number) : KKTP_DEFAULT;
+  }, [map]);
+  const saveIv = async (mapel, iv) => {
+    setMap(m => ({ ...m, [mapel]: iv }));
+    await setDoc(doc(db, 'users', dbId, 'data', 'kktpInterval'), { intervals: { [mapel]: iv } }, { merge: true });
+  };
+  return { getIv, saveIv };
+};
+
+// Pilih TP untuk deskripsi rapor (maksimal 4 TP) berdasarkan KKTP mata pelajaran.
+// kktpMax = batas atas kategori "Memadai" pada Interval KKTP mapel; nilai ≤ kktpMax = di bawah KKTP.
+// - TP rendah : TP di bawah KKTP, nilai terendah lebih dulu, maksimal 2.
+// - TP tinggi : TP yang mencapai KKTP, nilai tertinggi lebih dulu, sisa dari 4 (4 / 3 / 2 TP).
+const pilihTPTinggiRendah = (tpList, gf, kktpMax = KKTP_DEFAULT[1]) => {
+  const items = (tpList || [])
+    .map((tp, i) => ({ tp, i, v: parseNilaiTP((gf || {})[`tp_${tp.id}`]) }))
+    .filter(x => x.v !== null);
+  const rendah = items.filter(x => x.v <= kktpMax).sort((a, b) => a.v - b.v || a.i - b.i).slice(0, 2);
+  const tinggi = items.filter(x => x.v > kktpMax).sort((a, b) => b.v - a.v || a.i - b.i).slice(0, 4 - rendah.length);
+  return { tinggi, rendah };
+};
+
+// Kalimat capaian format e-rapor (Dapodik):
+//   "Mencapai Kompetensi dengan sangat baik dalam hal <TP tinggi>."  /  "Perlu peningkatan dalam hal <TP rendah>."
+const rapiTP = (arr) => arr.map(tp => String(tp.deskripsi).trim().replace(/[.\s]+$/, '')).join(', ');
+const susunBarisCapaian = (tinggi, rendah) => {
+  const t = (tinggi || []).filter(tp => tp.deskripsi);
+  const r = (rendah || []).filter(tp => tp.deskripsi);
+  const baris = [];
+  if (t.length) baris.push({ tipe: 'tinggi', teks: `Mencapai Kompetensi dengan sangat baik dalam hal ${rapiTP(t)}.` });
+  if (r.length) baris.push({ tipe: 'rendah', teks: `Perlu peningkatan dalam hal ${rapiTP(r)}.` });
+  return baris;
+};
+// Mode NILAI: TP tinggi/rendah dipilih otomatis dari angka & KKTP
+const generateDeskripsiTP = (tpList, gf, kktpMax = KKTP_DEFAULT[1]) => {
+  const { tinggi, rendah } = pilihTPTinggiRendah(tpList, gf, kktpMax);
+  return susunBarisCapaian(tinggi.map(x => x.tp), rendah.map(x => x.tp));
+};
+// Mode CENTANG: guru mencentang TP tinggi (T) dan TP rendah (R) per siswa — tanpa angka, tanpa batas jumlah.
+// Disimpan di field tpc_<idTP> pada catatan formatif siswa.
+const generateDeskripsiCentang = (tpList, gf) => {
+  const g = gf || {};
+  return susunBarisCapaian(
+    (tpList || []).filter(tp => g[`tpc_${tp.id}`] === 'T'),
+    (tpList || []).filter(tp => g[`tpc_${tp.id}`] === 'R'));
+};
+
+// Parser data tempel dari Excel/Sheets (tab-separated, mendukung sel ber-kutip dengan baris baru)
+const parseTSV = (text) => {
+  const rows = []; let row = [], cell = '', inQ = false;
+  const s = String(text || '').replace(/\r\n?/g, '\n');
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inQ) {
+      if (c === '"') { if (s[i + 1] === '"') { cell += '"'; i++; } else inQ = false; }
+      else cell += c;
+    } else if (c === '"' && cell === '') inQ = true;
+    else if (c === '\t') { row.push(cell); cell = ''; }
+    else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+    else cell += c;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter(r => r.some(c => String(c).trim() !== ''));
+};
+
+// Jendela Kelola TP: kode + deskripsi, tambah manual atau tempel dari Excel
+const KelolaTPModal = ({ title, tpList, onSaveList, onClose, showToast }) => {
+  const [mode, setMode] = React.useState('manual');
+  const [kode, setKode] = React.useState('');
+  const [deskripsi, setDeskripsi] = React.useState('');
+  const [editId, setEditId] = React.useState(null);
+  const [pasteText, setPasteText] = React.useState('');
+  const [replaceAll, setReplaceAll] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+
+  const parsed = React.useMemo(() => {
+    const rows = parseTSV(pasteText);
+    if (!rows.length) return [];
+    const start = /^kode/i.test(String(rows[0][0] || '').trim()) ? 1 : 0;
+    return rows.slice(start).map(r => {
+      const c = r.map(x => String(x || '').trim());
+      return c.length >= 2
+        ? { kode: c[0], deskripsi: c.slice(1).filter(Boolean).join(' ') }
+        : { kode: '', deskripsi: c[0] };
+    }).filter(r => r.deskripsi);
+  }, [pasteText]);
+
+  const resetForm = () => { setKode(''); setDeskripsi(''); setEditId(null); };
+
+  const handleSave = async () => {
+    if (!deskripsi.trim()) return showToast('Deskripsi TP wajib diisi', 'error');
+    const k = kode.trim(), d = deskripsi.trim();
+    const list = editId
+      ? tpList.map(tp => tp.id === editId ? { ...tp, kode: k, deskripsi: d } : tp)
+      : [...tpList, { id: 'tp_' + generateId(), kode: k, deskripsi: d }];
+    setSaving(true);
+    try { await onSaveList(list); showToast(editId ? 'TP diperbarui' : 'TP ditambahkan'); resetForm(); }
+    catch (e) { showToast('Gagal menyimpan TP: ' + e.message, 'error'); }
+    finally { setSaving(false); }
+  };
+
+  const handleDelete = async (id) => {
+    try { await onSaveList(tpList.filter(tp => tp.id !== id)); showToast('TP dihapus'); if (editId === id) resetForm(); }
+    catch (e) { showToast('Gagal menghapus TP: ' + e.message, 'error'); }
+  };
+
+  const findByKode = (arr, k) => k ? arr.findIndex(tp => String(tp.kode || '').trim().toLowerCase() === k.toLowerCase()) : -1;
+
+  const handleImport = async () => {
+    if (!parsed.length) return showToast('Belum ada TP yang terbaca dari data yang ditempel', 'error');
+    let list, tambah = 0, ubah = 0;
+    if (replaceAll) {
+      list = parsed.map(p => {
+        const i = findByKode(tpList, p.kode);
+        if (i >= 0) { ubah++; return { ...tpList[i], kode: p.kode, deskripsi: p.deskripsi }; }
+        tambah++; return { id: 'tp_' + generateId(), kode: p.kode, deskripsi: p.deskripsi };
+      });
+    } else {
+      list = [...tpList];
+      parsed.forEach(p => {
+        const i = findByKode(list, p.kode);
+        if (i >= 0) { list[i] = { ...list[i], deskripsi: p.deskripsi }; ubah++; }
+        else { list.push({ id: 'tp_' + generateId(), kode: p.kode, deskripsi: p.deskripsi }); tambah++; }
+      });
+    }
+    setSaving(true);
+    try {
+      await onSaveList(list);
+      showToast(`${tambah} TP ditambahkan${ubah ? `, ${ubah} diperbarui` : ''}`);
+      setPasteText('');
+    } catch (e) { showToast('Gagal mengimpor TP: ' + e.message, 'error'); }
+    finally { setSaving(false); }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={e => e.target === e.currentTarget && onClose()}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden max-h-[92vh] flex flex-col">
+        <div className="p-4 flex items-center justify-between shrink-0" style={{ background: 'linear-gradient(135deg,#5b21b6,#4338ca)' }}>
+          <h3 className="font-black text-white text-sm">🎯 Kelola TP — {title}</h3>
+          <button onClick={onClose} className="text-white/70 hover:text-white"><X size={18} /></button>
+        </div>
+        <div className="p-4 space-y-3 overflow-y-auto">
+          <div className="flex gap-1 bg-slate-100 p-1 rounded-xl w-fit">
+            {[{ id: 'manual', label: '✍ Tambah Manual' }, { id: 'excel', label: '📋 Tempel dari Excel' }].map(t => (
+              <button key={t.id} onClick={() => setMode(t.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${mode === t.id ? 'bg-white text-purple-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {mode === 'manual' && (
+            <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
+              <p className="text-xs font-black text-slate-600 uppercase tracking-wide">{editId ? '✏ Edit TP' : '+ Tambah TP Baru'}</p>
+              <input value={kode} onChange={e => setKode(e.target.value)} placeholder="Kode TP (cth: 3.1 atau TP-1)"
+                className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-purple-400" />
+              <textarea placeholder="Deskripsi TP (cth: Ananda mampu memahami operasi bilangan bulat)" value={deskripsi} onChange={e => setDeskripsi(e.target.value)} rows={3}
+                className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-purple-400 resize-none" />
+              <p className="text-[10px] text-slate-400">* Deskripsi inilah yang dipakai sebagai kalimat otomatis di deskripsi rapor siswa.</p>
+              <div className="flex gap-2">
+                <button onClick={handleSave} disabled={saving} className="flex-1 bg-purple-700 text-white py-2 rounded-xl font-bold text-sm hover:bg-purple-800 transition disabled:opacity-60">
+                  {editId ? 'Simpan Perubahan' : '+ Tambah TP'}
+                </button>
+                {editId && <button onClick={resetForm} className="px-4 bg-slate-100 text-slate-600 py-2 rounded-xl font-bold text-sm hover:bg-slate-200 transition">Batal</button>}
+              </div>
+            </div>
+          )}
+
+          {mode === 'excel' && (
+            <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
+              <p className="text-xs font-black text-slate-600 uppercase tracking-wide">📋 Tempel dari Excel</p>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Di Excel, blok <b>2 kolom</b>: kolom pertama <b>Kode TP</b>, kolom kedua <b>Deskripsi</b> (satu TP per baris), salin (Ctrl+C), lalu tempel di kotak ini (Ctrl+V).
+                Baris judul "Kode" diabaikan otomatis. Kode yang sudah ada hanya diperbarui deskripsinya.
+              </p>
+              <textarea value={pasteText} onChange={e => setPasteText(e.target.value)} rows={6}
+                placeholder={'3.1\tAnanda mampu memahami ...\n3.2\tAnanda mampu menganalisis ...'}
+                className="w-full border-2 border-dashed border-purple-200 rounded-xl px-3 py-2 text-xs font-mono outline-none focus:border-purple-400 focus:bg-purple-50/40 resize-y" />
+              {parsed.length > 0 && (
+                <div className="bg-white border border-slate-200 rounded-xl max-h-32 overflow-y-auto divide-y divide-slate-100">
+                  {parsed.map((p, i) => (
+                    <div key={i} className="flex gap-2 px-3 py-1.5 text-[11px]">
+                      <span className="font-black text-purple-700 shrink-0 min-w-[36px]">{p.kode || '—'}</span>
+                      <span className="text-slate-600">{p.deskripsi}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <label className="flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                <input type="checkbox" checked={replaceAll} onChange={e => setReplaceAll(e.target.checked)} className="accent-purple-700" />
+                Ganti seluruh daftar TP (TP lama yang kodenya tidak ada di data tempelan akan dihapus)
+              </label>
+              <button onClick={handleImport} disabled={saving || !parsed.length}
+                className="w-full bg-purple-700 text-white py-2 rounded-xl font-bold text-sm hover:bg-purple-800 transition disabled:opacity-50">
+                {saving ? 'Menyimpan…' : `Impor ${parsed.length} TP`}
+              </button>
+            </div>
+          )}
+
+          <div className="space-y-1.5 max-h-64 overflow-y-auto">
+            {!tpList.length && <p className="text-slate-400 text-xs text-center py-4">Belum ada TP.</p>}
+            {tpList.map((tp, i) => (
+              <div key={tp.id} className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2">
+                <span className="text-xs font-black text-purple-700 bg-purple-50 px-2 py-0.5 rounded shrink-0 min-w-[40px] text-center">{labelTP(tp, i)}</span>
+                <p className="flex-1 text-xs text-slate-700 leading-relaxed min-w-0">{tp.deskripsi || <span className="italic text-slate-400">Belum ada deskripsi</span>}</p>
+                <button onClick={() => { setMode('manual'); setEditId(tp.id); setKode(tp.kode || ''); setDeskripsi(tp.deskripsi || ''); }} className="p-1.5 text-blue-400 hover:bg-blue-50 rounded-lg transition shrink-0"><Edit2 size={13} /></button>
+                <button onClick={() => handleDelete(tp.id)} className="p-1.5 text-red-400 hover:bg-red-50 rounded-lg transition shrink-0"><Trash2 size={13} /></button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// TARIK NILAI PER TP DARI CBT (Supabase) — HANYA-BACA
+// Membaca tabel rekap_tp yang diisi CBT lewat tombol "Kirim ke Aplikasi Guru" di menu Rekap TP CBT.
+// Angkanya hasil hitungan CBT sendiri, jadi pasti sama dengan layar Rekap TP di CBT.
+// ==========================================
+const CBT_MAPEL_BAWAAN = ['Bahasa Indonesia','Pendidikan Pancasila','IPAS','Matematika','Seni Rupa','Bahasa Madura','Pendidikan Agama Islam','PJOK'];
+
+// "TP 1.1" ≈ "tp1.1" ≈ "1.1"
+const normKodeTP = (k) => String(k || '').toUpperCase().replace(/^\s*TP[\s.\-_:]*/, '').replace(/\s+/g, '');
+
+const cbtBaca = async (cfg, table, params) => {
+  const base = String(cfg.url || '').trim().replace(/\/+$/, '');
+  const key = String(cfg.key || '').trim();
+  if (!base || !key) throw new Error('URL dan anon key Supabase CBT belum diisi.');
+  const out = [];
+  for (let off = 0; ; off += 1000) {
+    const qs = new URLSearchParams({ ...params, limit: '1000', offset: String(off) }).toString();
+    const r = await fetch(`${base}/rest/v1/${table}?${qs}`, {
+      headers: { apikey: key, ...(key.startsWith('eyJ') ? { Authorization: `Bearer ${key}` } : {}) },
+    });
+    if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.message || `Gagal membaca ${table} (${r.status})`); }
+    const rows = await r.json();
+    out.push(...rows);
+    if (rows.length < 1000) break;
+  }
+  return out;
+};
+
+const TarikCBTModal = ({ onClose, showToast, students, tpList, getRecord, onSaveTpList, onSetValues, dbId, kelasLabel, semester, mapelDefault }) => {
+  const docRef = React.useMemo(() => doc(db, 'users', dbId, 'data', 'cbtSupabase'), [dbId]);
+  const [cfg, setCfg] = React.useState({ url: '', key: '', nsByKelas: {} });
+  const [tampilKoneksi, setTampilKoneksi] = React.useState(false);
+  const [kelasList, setKelasList] = React.useState([{ nama: 'Kelas utama CBT', ns: '' }]);
+  const [ns, setNs] = React.useState('');
+  const [mapelList, setMapelList] = React.useState(CBT_MAPEL_BAWAAN);
+  const [mapel, setMapel] = React.useState(CBT_MAPEL_BAWAAN.includes(mapelDefault) ? mapelDefault : CBT_MAPEL_BAWAAN[0]);
+  const [semCBT, setSemCBT] = React.useState(String(semester || '').toLowerCase() === 'genap' ? 'genap' : 'ganjil');
+  const [busy, setBusy] = React.useState('');
+  const [galat, setGalat] = React.useState('');
+  const [data, setData] = React.useState(null);        // { rows }
+  const [gabungTP, setGabungTP] = React.useState(true);
+
+  const muatKelasMapel = async (c, nsPilih) => {
+    const rows = await cbtBaca(c, 'kelas', { select: 'nama_kelas,namespace,tingkat,is_default' }).catch(() => []);
+    const lst = [{ nama: 'Kelas utama CBT', ns: '' }];
+    rows.forEach(k => { const n = k.namespace ?? ''; if (n !== '' && !lst.some(x => x.ns === n)) lst.push({ nama: k.nama_kelas || n, ns: n }); });
+    setKelasList(lst);
+    const simpan = (c.nsByKelas || {})[kelasLabel];
+    const cocok = rows.find(k => String(k.nama_kelas || '').trim().toLowerCase() === String(kelasLabel || '').trim().toLowerCase());
+    const pilih = nsPilih !== undefined ? nsPilih : (simpan !== undefined ? simpan : (cocok ? (cocok.namespace ?? '') : ''));
+    setNs(pilih);
+    return pilih;
+  };
+  const muatMapel = async (c, n) => {
+    const rows = await cbtBaca(c, 'config', { select: 'data', ns: 'eq.' + n, key: 'eq.mapel' }).catch(() => []);
+    const kustom = (rows[0] && rows[0].data && rows[0].data.kustom) || [];
+    const lst = [...CBT_MAPEL_BAWAAN, ...kustom.filter(m => !CBT_MAPEL_BAWAAN.includes(m))];
+    setMapelList(lst);
+    setMapel(m => lst.includes(m) ? m : (lst.includes(mapelDefault) ? mapelDefault : lst[0]));
+  };
+
+  React.useEffect(() => {
+    (async () => {
+      try {
+        const snap = await getDoc(docRef);
+        const c = snap.exists() ? { url: '', key: '', nsByKelas: {}, ...snap.data() } : { url: '', key: '', nsByKelas: {} };
+        setCfg(c);
+        if (!c.url || !c.key) { setTampilKoneksi(true); return; }
+        const n = await muatKelasMapel(c);
+        await muatMapel(c, n);
+      } catch (e) { setGalat(e.message); setTampilKoneksi(true); }
+    })();
+  }, [docRef]);
+
+  const simpanKoneksi = async () => {
+    setBusy('koneksi'); setGalat('');
+    try {
+      const c = { ...cfg, url: cfg.url.trim(), key: cfg.key.trim() };
+      await cbtBaca(c, 'kelas', { select: 'nama_kelas', limit: '1' });
+      await setDoc(docRef, { url: c.url, key: c.key, nsByKelas: c.nsByKelas || {} }, { merge: true });
+      setCfg(c); setTampilKoneksi(false);
+      const n = await muatKelasMapel(c); await muatMapel(c, n);
+      showToast('Koneksi ke CBT berhasil disimpan ✓');
+    } catch (e) { setGalat('Koneksi gagal: ' + e.message); }
+    finally { setBusy(''); }
+  };
+
+  const ambilData = async () => {
+    setBusy('ambil'); setGalat(''); setData(null);
+    try {
+      const rows = await cbtBaca(cfg, 'rekap_tp', {
+        select: 'nisn,kunci_tp,kode_tp,deskripsi,dapat,maks,persen,pending,asesmen,diperbarui',
+        ns: 'eq.' + ns, mapel: 'eq.' + mapel, semester: 'eq.' + semCBT,
+      });
+      setData({ rows });
+      const nsBaru = { ...(cfg.nsByKelas || {}), [kelasLabel]: ns };
+      setCfg(c => ({ ...c, nsByKelas: nsBaru }));
+      setDoc(docRef, { nsByKelas: nsBaru }, { merge: true }).catch(() => {});
+      if (!rows.length) setGalat('Belum ada rekap TP dari CBT untuk mapel dan semester ini. Di CBT, buka menu Rekap TP lalu tekan "Kirim ke Aplikasi Guru".');
+    } catch (e) {
+      setGalat(/rekap_tp/i.test(e.message) && !/belum ada rekap/i.test(e.message)
+        ? 'Tabel rekap_tp belum ada di Supabase CBT. Jalankan SQL tambahan (bagian rekap_tp di schema CBT) terlebih dahulu. Detail: ' + e.message
+        : 'Gagal mengambil data: ' + e.message);
+    } finally { setBusy(''); }
+  };
+
+  // Rencana penerapan ke daftar TP & nilai TP di aplikasi guru
+  const rencana = React.useMemo(() => {
+    if (!data || !data.rows.length) return null;
+    const siswaByNisn = new Map(students.filter(s => s.nisn).map(s => [String(s.nisn).trim(), s]));
+    const tpAda = new Map(tpList.map(t => [normKodeTP(t.kode), t]));
+    const kolomMap = new Map();     // kn → { kn, kode, deskripsi }
+    const grup = {};                // nisn → kn → { dapat, max, n, persen }
+    let pending = 0, terbaru = '';
+    const asesmenSet = new Set();
+    data.rows.forEach(r => {
+      const kode = r.kode_tp || r.kunci_tp;
+      const kn = normKodeTP(kode);
+      const e = kolomMap.get(kn) || { kn, kode, deskripsi: '' };
+      if (!e.deskripsi && r.deskripsi) e.deskripsi = r.deskripsi;
+      kolomMap.set(kn, e);
+      const nisn = String(r.nisn).trim();
+      const g = ((grup[nisn] = grup[nisn] || {})[kn] = grup[nisn][kn] || { dapat: 0, max: 0, n: 0, persen: null });
+      g.dapat += Number(r.dapat) || 0; g.max += Number(r.maks) || 0; g.n++; g.persen = r.persen;
+      pending += Number(r.pending) || 0;
+      if (r.diperbarui && String(r.diperbarui) > terbaru) terbaru = String(r.diperbarui);
+      (Array.isArray(r.asesmen) ? r.asesmen : []).forEach(a => asesmenSet.add(a));
+    });
+    // Satu baris per (siswa, TP) → persen CBT dipakai apa adanya. Bila dua kode CBT setara ("TP 1.1" & "1.1"), digabung.
+    const nilaiByNisn = {};
+    Object.entries(grup).forEach(([nisn, m]) => {
+      const out = {};
+      Object.entries(m).forEach(([kn, g]) => {
+        const p = g.n === 1 ? g.persen : (g.max > 0 ? Math.round(g.dapat / g.max * 100) : null);
+        if (p !== null && p !== undefined) out[kn] = { kode: kolomMap.get(kn).kode, persen: p };
+      });
+      nilaiByNisn[nisn] = out;
+    });
+    const kolom = [...kolomMap.values()].map(k => ({ ...k, ada: tpAda.has(k.kn) }))
+      .filter(k => Object.values(nilaiByNisn).some(m => m[k.kn]))
+      .sort((a, b) => String(a.kode).localeCompare(String(b.kode), 'id', { numeric: true }));
+    const baris = students.map(s => ({ s, nilai: s.nisn ? (nilaiByNisn[String(s.nisn).trim()] || {}) : {} }));
+    const nisnTakCocok = Object.keys(nilaiByNisn).filter(n => !siswaByNisn.has(n));
+    const adaDiCBT = baris.filter(b => Object.keys(b.nilai).length).length;
+    const tanpaNisn = students.filter(s => !s.nisn).length;
+    let timpa = 0;
+    baris.forEach(b => { const rec = getRecord(b.s.id) || {}; kolom.forEach(k => { const t = tpAda.get(k.kn); if (t && b.nilai[k.kn] && parseNilaiTP(rec['tp_' + t.id]) !== null) timpa++; }); });
+    return { kolom, baris, nisnTakCocok, adaDiCBT, tanpaNisn, timpa, tpAda, pending, terbaru, asesmen: [...asesmenSet] };
+  }, [data, students, tpList, getRecord]);
+
+  const terapkan = async () => {
+    if (!rencana) return;
+    setBusy('terapkan');
+    try {
+      let list = tpList.map(t => ({ ...t }));
+      let berubah = false;
+      const idByKn = new Map(list.map(t => [normKodeTP(t.kode), t.id]));
+      rencana.kolom.forEach(k => {
+        if (k.ada) {
+          const t = list.find(x => normKodeTP(x.kode) === k.kn);
+          if (t && !String(t.deskripsi || '').trim() && k.deskripsi) { t.deskripsi = k.deskripsi; berubah = true; }
+        } else if (gabungTP) {
+          const id = 'tp_' + generateId();
+          list.push({ id, kode: k.kode, deskripsi: k.deskripsi || '' });
+          idByKn.set(k.kn, id); berubah = true;
+        }
+      });
+      if (berubah) await onSaveTpList(list);
+      const updates = [];
+      rencana.baris.forEach(b => {
+        Object.entries(b.nilai).forEach(([kn, c]) => {
+          const tpId = idByKn.get(kn);
+          if (tpId) updates.push({ siswaId: b.s.id, tpId, value: String(c.persen) });
+        });
+      });
+      if (!updates.length) { showToast('Tidak ada nilai yang bisa diterapkan (cek kecocokan NISN dan kode TP).', 'error'); return; }
+      await onSetValues(updates);
+      showToast(`${updates.length} nilai TP dari CBT berhasil diterapkan ✓`);
+      onClose();
+    } catch (e) { showToast('Gagal menerapkan: ' + e.message, 'error'); }
+    finally { setBusy(''); }
+  };
+
+  const fmtWaktu = (iso) => { try { return new Date(iso).toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }); } catch { return iso; } };
+  const selCls = 'w-full border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-purple-400 bg-white';
+  return (
+    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={e => e.target === e.currentTarget && !busy && onClose()}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden max-h-[92vh] flex flex-col">
+        <div className="p-4 flex items-center justify-between shrink-0" style={{ background: 'linear-gradient(135deg,#0e7490,#4338ca)' }}>
+          <h3 className="font-black text-white text-sm">🔄 Tarik Nilai TP dari CBT</h3>
+          <button onClick={onClose} className="text-white/70 hover:text-white"><X size={18} /></button>
+        </div>
+        <div className="p-4 space-y-3 overflow-y-auto">
+          <p className="text-[11px] text-slate-500 leading-relaxed">Data dibaca dari rekap TP yang dikirim CBT (hanya-baca). Angkanya hasil hitungan CBT sendiri. Siswa dicocokkan lewat <b>NISN</b>, TP lewat <b>kode TP</b>. Tidak ada yang tersimpan sebelum Anda menekan <b>Terapkan</b>.</p>
+
+          {galat && <p className="text-xs font-bold text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2">{galat}</p>}
+
+          <div className="border border-slate-200 rounded-xl">
+            <button onClick={() => setTampilKoneksi(v => !v)} className="w-full flex items-center justify-between px-3 py-2 text-xs font-bold text-slate-600">
+              <span>⚙ Koneksi Supabase CBT {cfg.url && cfg.key ? '· tersimpan ✓' : '· belum diatur'}</span><span>{tampilKoneksi ? '▲' : '▼'}</span>
+            </button>
+            {tampilKoneksi && (
+              <div className="px-3 pb-3 space-y-2">
+                <input value={cfg.url} onChange={e => setCfg(c => ({ ...c, url: e.target.value }))} placeholder="Project URL (https://xxxx.supabase.co)" className={selCls} />
+                <input value={cfg.key} onChange={e => setCfg(c => ({ ...c, key: e.target.value }))} placeholder="anon / publishable key" className={selCls} />
+                <p className="text-[10px] text-slate-400">Pakai kunci yang sama dengan yang dipakai CBT (anon key). Jangan memakai service_role key.</p>
+                <button onClick={simpanKoneksi} disabled={busy === 'koneksi'} className="bg-cyan-700 text-white px-4 py-2 rounded-xl font-bold text-xs hover:bg-cyan-800 transition disabled:opacity-60">{busy === 'koneksi' ? 'Menguji…' : 'Uji & Simpan Koneksi'}</button>
+              </div>
+            )}
+          </div>
+
+          {cfg.url && cfg.key && (
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-500 mb-1 uppercase">Kelas di CBT</label>
+                <select value={ns} onChange={async e => { setNs(e.target.value); setData(null); try { await muatMapel(cfg, e.target.value); } catch {} }} className={selCls}>
+                  {kelasList.map(k => <option key={k.ns || 'utama'} value={k.ns}>{k.nama}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-500 mb-1 uppercase">Mapel di CBT</label>
+                <select value={mapel} onChange={e => { setMapel(e.target.value); setData(null); }} className={selCls}>
+                  {mapelList.map(m => <option key={m} value={m}>{m}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-500 mb-1 uppercase">Semester</label>
+                <select value={semCBT} onChange={e => { setSemCBT(e.target.value); setData(null); }} className={selCls}>
+                  <option value="ganjil">Ganjil</option>
+                  <option value="genap">Genap</option>
+                </select>
+              </div>
+              <button onClick={ambilData} disabled={!!busy} className="bg-purple-700 text-white py-2 rounded-xl font-bold text-xs hover:bg-purple-800 transition disabled:opacity-60">{busy === 'ambil' ? 'Mengambil…' : '⬇ Ambil Data CBT'}</button>
+            </div>
+          )}
+
+          {rencana && (
+            <>
+              <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                Terakhir dikirim dari CBT: <b>{rencana.terbaru ? fmtWaktu(rencana.terbaru) : '-'}</b>
+                {rencana.asesmen.length > 0 && <> · asesmen yang dihitung: <b>{rencana.asesmen.join(', ')}</b></>}
+                . Kalau guru baru mengoreksi di CBT, minta ia menekan ulang "Kirim ke Aplikasi Guru".
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                {[['Siswa terbaca di CBT', rencana.adaDiCBT + '/' + students.length], ['TP ditemukan', rencana.kolom.length], ['NISN CBT tak cocok', rencana.nisnTakCocok.length], ['Siswa tanpa NISN', rencana.tanpaNisn]].map(([l, v]) => (
+                  <div key={l} className="bg-white border border-slate-200 rounded-xl py-2"><p className="text-sm font-black text-slate-800">{v}</p><p className="text-[10px] text-slate-400">{l}</p></div>
+                ))}
+              </div>
+              {rencana.pending > 0 && (
+                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-100 rounded-xl px-3 py-2">⚠ {rencana.pending} jawaban uraian/isian belum dikoreksi di CBT, sehingga belum ikut dihitung.</p>
+              )}
+              {rencana.kolom.length > 0 ? (
+                <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-72">
+                  <table className="w-full text-xs whitespace-nowrap">
+                    <thead className="bg-slate-800 text-slate-100 sticky top-0">
+                      <tr>
+                        <th className="p-2 text-left">Nama</th>
+                        {rencana.kolom.map(k => <th key={k.kn} className="p-2 text-center" title={k.deskripsi}>{k.kode}{!k.ada && <span className="block text-[9px] font-normal text-amber-300">baru</span>}</th>)}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rencana.baris.map(b => (
+                        <tr key={b.s.id} className="border-b border-slate-100">
+                          <td className="p-1.5 font-bold text-slate-700 max-w-[160px] truncate">{b.s.nama}</td>
+                          {rencana.kolom.map(k => <td key={k.kn} className="p-1.5 text-center text-slate-700">{b.nilai[k.kn] ? b.nilai[k.kn].persen : <span className="text-slate-300">—</span>}</td>)}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : <p className="text-xs text-slate-400 text-center py-3">Rekap dari CBT belum berisi nilai TP yang bisa dipakai.</p>}
+              {rencana.kolom.some(k => !k.ada) && (
+                <label className="flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                  <input type="checkbox" checked={gabungTP} onChange={e => setGabungTP(e.target.checked)} className="accent-purple-700" />
+                  Tambahkan TP baru dari CBT ke daftar TP di sini ({rencana.kolom.filter(k => !k.ada).map(k => k.kode).join(', ')})
+                </label>
+              )}
+              <p className="text-[10px] text-slate-400">
+                Nilai TP = persentase hasil rekap CBT apa adanya.
+                {rencana.timpa > 0 ? <b className="text-amber-700"> {rencana.timpa} nilai TP yang sudah terisi akan ditimpa.</b> : ' Tidak ada nilai TP yang sudah terisi yang akan ditimpa.'}
+              </p>
+              <button onClick={terapkan} disabled={!!busy || !rencana.kolom.length} className="w-full bg-emerald-600 text-white py-2.5 rounded-xl font-bold text-sm hover:bg-emerald-700 transition disabled:opacity-50">
+                {busy === 'terapkan' ? 'Menerapkan…' : '✅ Terapkan ke Nilai TP'}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// Sub menu "Nilai TP": input nilai angka per TP, deskripsi rapor otomatis dari TP tertinggi/terendah
+const NilaiTPPanel = ({ students, tpList, getRecord, nilaiSettings, onChangeSettings, onSetValues, onOpenKelola, showToast, mapelLabel, kktpMax = KKTP_DEFAULT[1], cbt, tpNilaiAktif = false }) => {
+  const [startIdx, setStartIdx] = React.useState(0);
+  const [showCBT, setShowCBT] = React.useState(false);
+  // Bawaan: mode CENTANG (TP tinggi / rendah). Input nilai angka & CBT hanya muncul jika diaktifkan di menu Pengaturan.
+  const isNilai = tpNilaiAktif && ((nilaiSettings && nilaiSettings.modeTP) || 'nilai') === 'nilai';
+  const ubahMode = (m) => onChangeSettings && onChangeSettings({ ...nilaiSettings, modeTP: m });
+  const modalCBT = (showCBT && cbt && isNilai) ? (
+    <TarikCBTModal onClose={() => setShowCBT(false)} showToast={showToast} students={students} tpList={tpList} getRecord={getRecord}
+      onSaveTpList={cbt.onSaveTpList} onSetValues={onSetValues} dbId={cbt.dbId} kelasLabel={cbt.kelasLabel} semester={cbt.semester} mapelDefault={cbt.mapelDefault} />
+  ) : null;
+
+  if (!tpList.length) {
+    return (
+      <div className="bg-white rounded-2xl p-8 text-center border border-slate-100 shadow-sm">
+        <p className="text-slate-400 text-sm font-medium">Belum ada Tujuan Pembelajaran{mapelLabel ? ` untuk ${mapelLabel}` : ''}.</p>
+        <p className="text-slate-400 text-xs mt-1 mb-3">Tambahkan manual atau tempel langsung dari Excel (kode TP + deskripsi).</p>
+        <div className="flex gap-2 justify-center flex-wrap">
+          <button onClick={onOpenKelola} className="bg-purple-700 text-white px-5 py-2 rounded-xl font-bold text-sm hover:bg-purple-800 transition">🎯 Kelola TP</button>
+          {cbt && isNilai && <button onClick={() => setShowCBT(true)} className="bg-cyan-700 text-white px-5 py-2 rounded-xl font-bold text-sm hover:bg-cyan-800 transition">🔄 Tarik dari CBT</button>}
+        </div>
+        {modalCBT}
+      </div>
+    );
+  }
+
+  const handlePaste = (e) => {
+    e.preventDefault();
+    const rows = parseTSV(e.clipboardData.getData('text/plain'));
+    if (!rows.length) return;
+    const updates = [];
+    rows.forEach((r, ri) => {
+      if (ri >= students.length) return;
+      r.forEach((raw, ci) => {
+        const tp = tpList[startIdx + ci];
+        if (!tp) return;
+        const v = parseNilaiTP(raw);
+        if (v === null) return;
+        updates.push({ siswaId: students[ri].id, tpId: tp.id, value: String(v) });
+      });
+    });
+    if (!updates.length) return showToast('Tidak ada nilai valid (0–100) yang bisa ditempel', 'error');
+    onSetValues(updates);
+    showToast(`${updates.length} nilai TP berhasil ditempel ✓`);
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {tpNilaiAktif ? (
+          <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5 text-xs font-bold">
+            <button onClick={() => ubahMode('centang')} className={`px-3 py-1.5 rounded-lg transition ${!isNilai ? 'bg-purple-700 text-white' : 'text-slate-500 hover:bg-slate-50'}`}>☑ Centang TP</button>
+            <button onClick={() => ubahMode('nilai')} className={`px-3 py-1.5 rounded-lg transition ${isNilai ? 'bg-purple-700 text-white' : 'text-slate-500 hover:bg-slate-50'}`}>🔢 Input Nilai / CBT</button>
+          </div>
+        ) : (
+          <span className="text-[11px] text-slate-400">Centang TP tinggi dan TP rendah tiap siswa. Input nilai angka &amp; CBT dapat diaktifkan di menu Pengaturan.</span>
+        )}
+        {cbt && isNilai && (
+          <button onClick={() => setShowCBT(true)} className="flex items-center gap-1.5 bg-cyan-700 text-white px-3.5 py-1.5 rounded-xl font-bold text-xs hover:bg-cyan-800 transition shadow-sm">🔄 Tarik Nilai dari CBT</button>
+        )}
+      </div>
+      {modalCBT}
+      <div className="bg-white rounded-2xl p-3 border border-slate-100 shadow-sm grid grid-cols-1 md:grid-cols-2 gap-2">
+        {tpList.map((tp, i) => (
+          <div key={tp.id} className="flex items-start gap-2 bg-purple-50 border border-purple-100 rounded-lg px-3 py-2">
+            <span className="text-xs font-black text-purple-700 shrink-0 min-w-[2.25rem] bg-white border border-purple-100 rounded px-1.5 py-0.5 text-center">{labelTP(tp, i)}</span>
+            <span className="text-xs text-purple-700 leading-relaxed break-words min-w-0">{tp.deskripsi || '-'}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
+        {isNilai && <div className="px-4 py-3 flex items-center gap-x-4 gap-y-2 flex-wrap border-b border-slate-100 bg-slate-50">
+          <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wide">📋 Tempel mulai dari:</span>
+            <select value={startIdx} onChange={e => setStartIdx(Number(e.target.value))}
+              className="border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-purple-400 bg-white">
+              {tpList.map((tp, i) => <option key={tp.id} value={i}>{labelTP(tp, i)}</option>)}
+            </select>
+            <div onPaste={handlePaste} tabIndex={0}
+              className="flex-1 min-w-[140px] border-2 border-dashed border-purple-200 rounded-xl px-3 py-1.5 text-[11px] text-slate-400 text-center cursor-pointer hover:border-purple-400 hover:bg-purple-50 focus:outline-none focus:border-purple-500 focus:bg-purple-50 transition">
+              Klik di sini → Ctrl+V (bisa banyak kolom TP sekaligus)
+            </div>
+          </div>
+        </div>}
+        {!isNilai && <div className="px-4 py-2.5 border-b border-slate-100 bg-slate-50 text-[11px] text-slate-500 flex flex-wrap items-center gap-x-4 gap-y-1"><span><b className="text-emerald-600">▲</b> = TP tinggi (menonjol)</span><span><b className="text-rose-600">▼</b> = TP rendah (perlu bimbingan)</span><span>Klik lagi untuk membatalkan. Tidak ada batas jumlah centang.</span></div>}
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left whitespace-nowrap">
+            <thead>
+              <tr className="bg-slate-800 text-slate-100 text-xs">
+                <th className="p-2 font-bold border-r border-slate-700 w-8 text-center">No</th>
+                <th className="p-2 font-bold border-r border-slate-700 min-w-[150px]">Nama Lengkap</th>
+                {tpList.map((tp, i) => (
+                  <th key={tp.id} className="p-2 font-bold border-r border-slate-700 text-center min-w-[60px] text-[11px]" title={tp.deskripsi}>{labelTP(tp, i)}</th>
+                ))}
+                <th className="p-2 font-bold text-center min-w-[220px] bg-slate-700 text-[10px]">Deskripsi Rapor Otomatis (TP tinggi / TP rendah)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {students.map((s, idx) => {
+                const gf = getRecord(s.id) || {};
+                let idTinggi, idRendah, deskripsi;
+                if (isNilai) {
+                  const { tinggi, rendah } = pilihTPTinggiRendah(tpList, gf, kktpMax);
+                  idTinggi = new Set(tinggi.map(x => x.tp.id));
+                  idRendah = new Set(rendah.map(x => x.tp.id));
+                  deskripsi = generateDeskripsiTP(tpList, gf, kktpMax);
+                } else {
+                  idTinggi = new Set(tpList.filter(tp => gf[`tpc_${tp.id}`] === 'T').map(tp => tp.id));
+                  idRendah = new Set(tpList.filter(tp => gf[`tpc_${tp.id}`] === 'R').map(tp => tp.id));
+                  deskripsi = generateDeskripsiCentang(tpList, gf);
+                }
+                return (
+                  <tr key={s.id} className="border-b border-slate-50 hover:bg-slate-50 transition">
+                    <td className="p-1.5 text-center font-bold text-slate-400 text-xs border-r border-slate-100">{idx + 1}</td>
+                    <td className="p-1.5 font-bold text-slate-800 text-xs border-r border-slate-100 max-w-[150px] truncate">{s.nama}</td>
+                    {tpList.map((tp) => {
+                      const isTinggi = idTinggi.has(tp.id);
+                      const isRendah = idRendah.has(tp.id);
+                      if (!isNilai) {
+                        const cv = gf[`tpc_${tp.id}`] || '';
+                        const set = (val) => onSetValues([{ siswaId: s.id, tpId: tp.id, prefix: 'tpc', value: cv === val ? '' : val }]);
+                        return (
+                          <td key={tp.id} className="p-1 border-r border-slate-100 text-center">
+                            <div className="inline-flex gap-1">
+                              <button type="button" title="TP tinggi" onClick={() => set('T')}
+                                className={`w-6 h-6 rounded text-[11px] font-black border transition ${cv === 'T' ? 'bg-emerald-500 border-emerald-600 text-white' : 'bg-white border-slate-200 text-slate-300 hover:border-emerald-400 hover:text-emerald-500'}`}>▲</button>
+                              <button type="button" title="TP rendah" onClick={() => set('R')}
+                                className={`w-6 h-6 rounded text-[11px] font-black border transition ${cv === 'R' ? 'bg-rose-500 border-rose-600 text-white' : 'bg-white border-slate-200 text-slate-300 hover:border-rose-400 hover:text-rose-500'}`}>▼</button>
+                            </div>
+                          </td>
+                        );
+                      }
+                      const raw = gf[`tp_${tp.id}`];
+                      const v = parseNilaiTP(raw);
+                      return (
+                        <td key={tp.id} className="p-1 border-r border-slate-100 text-center">
+                          <input type="number" min="0" max="100" value={v !== null ? raw : ''}
+                            onChange={e => onSetValues([{ siswaId: s.id, tpId: tp.id, value: e.target.value }])}
+                            className={`w-12 p-1 text-center rounded text-xs font-bold outline-none border focus:ring-1 focus:ring-purple-500 transition-all ${
+                              isRendah ? 'bg-rose-50 border-rose-300 text-rose-700' :
+                              isTinggi ? 'bg-emerald-50 border-emerald-300 text-emerald-700' :
+                              'bg-slate-50 border-slate-200 text-slate-700 focus:bg-white'}`} />
+                        </td>
+                      );
+                    })}
+                    <td className="p-2 text-[10px] text-slate-600 leading-relaxed max-w-[260px] whitespace-normal">
+                      {deskripsi.length ? deskripsi.map((b, bi) => (
+                        <p key={bi} className={bi > 0 ? 'mt-1.5 pt-1.5 border-t border-slate-100' : ''}>
+                          <span className={`inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle ${b.tipe === 'tinggi' ? 'bg-emerald-500' : 'bg-rose-500'}`}></span>{b.teks}
+                        </p>
+                      )) : <span className="text-slate-300 italic">Belum ada nilai</span>}
+                    </td>
+                  </tr>
+                );
+              })}
+              {!students.length && <tr><td colSpan={tpList.length + 3} className="p-6 text-center text-slate-400 text-xs">Belum ada data siswa.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex flex-wrap gap-x-5 gap-y-1">
+          {isNilai ? (
+            <>
+              <p className="text-[10px] text-slate-400">* Nilai TP berupa angka 0–100 dan <b>tidak memengaruhi nilai akhir</b> (acuan tetap nilai Sumatif).</p>
+              <p className="text-[10px] text-slate-400">* KKTP {mapelLabel}: nilai ≤ <b>{kktpMax}</b> dianggap di bawah KKTP (atur di menu Statistik → Interval KKTP).</p>
+              <p className="text-[10px] text-slate-400">* Deskripsi rapor otomatis maks. 4 TP: <span className="text-rose-600 font-bold">TP di bawah KKTP (merah, maks. 2, nilai terendah)</span>; sisanya <span className="text-emerald-600 font-bold">TP tinggi (hijau)</span>.</p>
+            </>
+          ) : (
+            <p className="text-[10px] text-slate-400">* Deskripsi rapor otomatis disusun dari TP yang dicentang: <span className="text-emerald-600 font-bold">TP tinggi</span> disebut sebagai capaian, <span className="text-rose-600 font-bold">TP rendah</span> sebagai yang masih perlu bimbingan. Centangan tidak memengaruhi nilai akhir.</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// EKSTRAKURIKULER (tab di Rekap Nilai — dibaca otomatis oleh Buku Induk)
+// ==========================================
+const EKSTRA_PREDIKAT = ['Sangat Baik', 'Baik', 'Cukup', 'Kurang'];
+const EKSTRA_DEFAULT = [{ id: 'pramuka', nama: 'Pendidikan Kepramukaan' }];
+// Daftar kegiatan dibuat SEKALI (berlaku untuk semua semester & tahun). Predikat/keterangan siswa tetap per semester.
+const EKSTRA_KEG_DOC = 'ekstra_kegiatan';
+const ekstraDocKeySem = (tahun, sem) => `ekstra_${tahun}_${sem}`.replace(/[^a-zA-Z0-9_]/g, '_');
+const ekstraDocKey = (ctx) => ekstraDocKeySem(ctx.activeTahun, ctx.activeSemester);
+// Prioritas: daftar bersama -> daftar lama di dokumen semester (data sebelum perubahan) -> default Pramuka
+const resolveEkstraKegiatan = (listBersama, legacy) =>
+  (listBersama && listBersama.length) ? listBersama : (legacy && legacy.length) ? legacy : EKSTRA_DEFAULT;
+const ekstraKeteranganDefault = (namaSiswa, kegiatan, predikat) => {
+  const depan = (namaSiswa || '').trim().split(/\s+/)[0] || 'Ananda';
+  if (predikat === 'Sangat Baik') return `Ananda ${depan} sangat aktif dan menunjukkan kemampuan yang sangat baik dalam kegiatan ${kegiatan}.`;
+  if (predikat === 'Baik') return `Ananda ${depan} aktif dan menunjukkan kemampuan yang baik dalam kegiatan ${kegiatan}.`;
+  if (predikat === 'Cukup') return `Ananda ${depan} cukup aktif dalam kegiatan ${kegiatan} dan perlu terus ditingkatkan.`;
+  return `Ananda ${depan} perlu bimbingan dan peningkatan keaktifan dalam kegiatan ${kegiatan}.`;
+};
+
+const EkstrakurikulerSection = ({ students, ctx, showToast }) => {
+  const [kegiatan, setKegiatan] = useState(EKSTRA_DEFAULT);
+  const [nilai, setNilai] = useState({});
+  const [aktifId, setAktifId] = useState('pramuka');
+  const [namaInput, setNamaInput] = useState('');
+  const [editId, setEditId] = useState(null);
+
+  const docRef = () => doc(db, 'users', ctx.dbId, 'data', ekstraDocKey(ctx));
+  const kegRef = () => doc(db, 'users', ctx.dbId, 'data', EKSTRA_KEG_DOC);
+  const [kegBersama, setKegBersama] = useState([]);
+  const [kegLegacy, setKegLegacy] = useState([]);
+
+  useEffect(() => {
+    if (!ctx.dbId) return;
+    const unsub = onSnapshot(docRef(), snap => {
+      const dt = snap.exists() ? snap.data() : {};
+      setKegLegacy(dt.kegiatan || []);
+      setNilai(dt.nilai || {});
+    });
+    const unsub2 = onSnapshot(kegRef(), snap => setKegBersama(snap.exists() ? (snap.data().list || []) : []));
+    return () => { unsub(); unsub2(); };
+  }, [ctx.dbId, ctx.activeTahun, ctx.activeSemester]);
+
+  useEffect(() => {
+    const list = resolveEkstraKegiatan(kegBersama, kegLegacy);
+    setKegiatan(list);
+    setAktifId(prev => (list.find(k => k.id === prev) ? prev : list[0].id));
+  }, [kegBersama, kegLegacy]);
+
+  const saveKegiatan = async (list) => {
+    setKegiatan(list);
+    await setDoc(kegRef(), { list }, { merge: true });
+  };
+
+  const handleSimpanKegiatan = async () => {
+    const nama = namaInput.trim();
+    if (!nama) return showToast('Nama kegiatan wajib diisi', 'error');
+    if (editId) {
+      await saveKegiatan(kegiatan.map(k => k.id === editId ? { ...k, nama } : k));
+      showToast('Kegiatan diperbarui');
+    } else {
+      const id = 'ex_' + generateId();
+      await saveKegiatan([...kegiatan, { id, nama }]);
+      setAktifId(id);
+      showToast('Kegiatan ditambahkan');
+    }
+    setNamaInput(''); setEditId(null);
+  };
+
+  const handleHapusKegiatan = async (id) => {
+    if (kegiatan.length <= 1) return showToast('Minimal harus ada satu kegiatan', 'error');
+    await saveKegiatan(kegiatan.filter(k => k.id !== id));
+    showToast('Kegiatan dihapus');
+  };
+
+  const setNilaiSiswa = async (siswaId, patch) => {
+    const key = `${siswaId}__${aktifId}`;
+    const cur = nilai[key] || { predikat: '', keterangan: '' };
+    const next = { ...cur, ...patch };
+    setNilai(prev => ({ ...prev, [key]: next }));
+    await setDoc(docRef(), { nilai: { [key]: next } }, { merge: true });
+  };
+
+  const aktif = kegiatan.find(k => k.id === aktifId) || kegiatan[0];
+  const sorted = [...students].sort((a, b) => a.nama.localeCompare(b.nama));
+  const warna = { 'Sangat Baik': 'bg-emerald-50 border-emerald-200 text-emerald-700', 'Baik': 'bg-blue-50 border-blue-200 text-blue-700', 'Cukup': 'bg-amber-50 border-amber-200 text-amber-700', 'Kurang': 'bg-red-50 border-red-200 text-red-600' };
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-4 space-y-3">
+        <div className="flex flex-wrap gap-2">
+          {kegiatan.map(k => (
+            <div key={k.id} className={`flex items-center gap-1 rounded-xl border px-2 py-1 ${k.id === aktifId ? 'bg-purple-700 border-purple-700 text-white' : 'bg-white border-slate-200 text-slate-600'}`}>
+              <button onClick={() => setAktifId(k.id)} className="text-xs font-bold px-1">{k.nama}</button>
+              <button onClick={() => { setEditId(k.id); setNamaInput(k.nama); }} className="p-0.5 opacity-70 hover:opacity-100"><Edit2 size={11}/></button>
+              <button onClick={() => handleHapusKegiatan(k.id)} className="p-0.5 opacity-70 hover:opacity-100"><Trash2 size={11}/></button>
+            </div>
+          ))}
+        </div>
+        <div className="flex gap-2">
+          <input type="text" value={namaInput} onChange={e => setNamaInput(e.target.value)} placeholder={editId ? 'Ubah nama kegiatan...' : 'Tambah kegiatan (mis. Drumband, Futsal, Seni Tari)'}
+            className="flex-1 bg-slate-50 border border-slate-200 p-2 rounded-xl text-xs outline-none focus:ring-2 focus:ring-purple-500" />
+          <button onClick={handleSimpanKegiatan} className="px-3 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700">{editId ? 'Simpan' : '+ Tambah'}</button>
+          {editId && <button onClick={() => { setEditId(null); setNamaInput(''); }} className="px-3 py-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-500">Batal</button>}
+        </div>
+      </div>
+
+      <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
+        <div className="px-4 py-2.5 bg-slate-800 text-white text-xs font-bold">{aktif?.nama} · nilai {ctx.activeSemester} {ctx.activeTahun}</div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left">
+            <thead>
+              <tr className="bg-slate-50 text-slate-500 text-[11px] border-b border-slate-100">
+                <th className="p-2 w-8 text-center font-bold">No</th>
+                <th className="p-2 font-bold">Nama Siswa</th>
+                <th className="p-2 w-36 font-bold text-center">Predikat</th>
+                <th className="p-2 font-bold">Keterangan <span className="font-normal text-slate-400">(kosong = otomatis)</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.length === 0 && <tr><td colSpan="4" className="p-6 text-center text-slate-400 text-xs">Belum ada data siswa.</td></tr>}
+              {sorted.map((s, idx) => {
+                const rec = nilai[`${s.id}__${aktifId}`] || { predikat: '', keterangan: '' };
+                return (
+                  <tr key={s.id} className="border-b border-slate-50 hover:bg-slate-50">
+                    <td className="p-2 text-center text-xs font-bold text-slate-400">{idx + 1}</td>
+                    <td className="p-2 text-xs font-bold text-slate-800">{s.nama}</td>
+                    <td className="p-1.5">
+                      <select value={rec.predikat || ''} onChange={e => setNilaiSiswa(s.id, { predikat: e.target.value })}
+                        className={`w-full p-1.5 rounded-lg text-xs font-bold outline-none border text-center ${warna[rec.predikat] || 'bg-slate-50 border-slate-200 text-slate-400'}`}>
+                        <option value="">—</option>
+                        {EKSTRA_PREDIKAT.map(p => <option key={p} value={p}>{p}</option>)}
+                      </select>
+                    </td>
+                    <td className="p-1.5">
+                      <input key={`${s.id}${aktifId}${rec.keterangan || ''}`} type="text" defaultValue={rec.keterangan || ''}
+                        onBlur={e => { if (e.target.value !== (rec.keterangan || '')) setNilaiSiswa(s.id, { keterangan: e.target.value }); }}
+                        placeholder={rec.predikat ? ekstraKeteranganDefault(s.nama, aktif?.nama, rec.predikat) : ''}
+                        className="w-full bg-slate-50 border border-slate-200 p-1.5 rounded-lg text-xs outline-none focus:ring-1 focus:ring-purple-500" />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+
+const GradesSection = ({ students, grades, attendance, ctx, showToast, tpNilaiAktif }) => {
   // Koding dan Kecerdasan Artifisial hanya untuk guru kelas 5 dan kelas 6
   const isKelas5Atau6Nilai = ctx.loggedInKelas === 'Kelas 5' || ctx.loggedInKelas === 'Kelas 6';
   const mapelOptionsRekap = React.useMemo(() => (
@@ -5020,44 +7076,27 @@ const GradesSection = ({ students, grades, attendance, ctx, showToast }) => {
   const [nilaiSettings, setNilaiSettings] = useState({ jumlahS: 4, bobotS: 70, bobotSAS: 30 });
   const [showTpModal, setShowTpModal]     = useState(false);
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
-  const [tpForm, setTpForm]               = useState({ deskripsi: '' });
-  const [tpEditId, setTpEditId]           = useState(null);
 
   React.useEffect(() => {
     if (!ctx.dbId || !mapelAktif) return;
     const key = mapelAktif.replace(/\s/g,'_');
-    const unsub1 = onSnapshot(doc(db,'users',ctx.dbId,'data',`tpSettings_${key}`), snap => {
-      setTpList(snap.exists() ? (snap.data().list||[]) : []);
-    });
-    const unsub2 = onSnapshot(doc(db,'users',ctx.dbId,'data',`nilaiSettings_${key}`), snap => {
-      setNilaiSettings(snap.exists()
-        ? { jumlahS: snap.data().jumlahS??4, bobotS: snap.data().bobotS??70, bobotSAS: snap.data().bobotSAS??30 }
-        : { jumlahS:4, bobotS:70, bobotSAS:30 });
-    });
+    const unsub1 = subscribeSemDoc(ctx.dbId, `tpSettings_${key}`, ctx.activeSemester, d => setTpList(d ? (d.list||[]) : []));
+    const unsub2 = subscribeSemDoc(ctx.dbId, `nilaiSettings_${key}`, ctx.activeSemester, d => setNilaiSettings(nsFromDoc(d)));
     return () => { unsub1(); unsub2(); };
-  }, [ctx.dbId, mapelAktif]);
+  }, [ctx.dbId, mapelAktif, ctx.activeSemester]);
 
   const saveNilaiSettings = async (ns) => {
     setNilaiSettings(ns);
-    await setDoc(doc(db,'users',ctx.dbId,'data',`nilaiSettings_${mapelAktif.replace(/\s/g,'_')}`), ns, {merge:true});
+    await setDoc(semDocRef(ctx.dbId, `nilaiSettings_${mapelAktif.replace(/\s/g,'_')}`, ctx.activeSemester), ns, {merge:true});
   };
 
   const saveTpList = async (list) => {
     setTpList(list);
-    await setDoc(doc(db,'users',ctx.dbId,'data',`tpSettings_${mapelAktif.replace(/\s/g,'_')}`), {list});
+    await setDoc(semDocRef(ctx.dbId, `tpSettings_${mapelAktif.replace(/\s/g,'_')}`, ctx.activeSemester), {list});
   };
 
-  const handleTpSave = async () => {
-    if (!tpForm.deskripsi.trim()) return showToast('Deskripsi TP wajib diisi','error');
-    const newList = tpEditId
-      ? tpList.map(tp => tp.id===tpEditId ? {...tp, deskripsi:tpForm.deskripsi.trim()} : tp)
-      : [...tpList, {id:'tp_'+generateId(), deskripsi:tpForm.deskripsi.trim()}];
-    await saveTpList(newList);
-    setShowTpModal(false); setTpForm({deskripsi:''}); setTpEditId(null);
-    showToast(tpEditId ? 'TP diperbarui' : 'TP ditambahkan');
-  };
-
-  const handleTpDelete = async (id) => { await saveTpList(tpList.filter(tp=>tp.id!==id)); showToast('TP dihapus'); };
+  const handleSaveTpList = async (list) => { await saveTpList(list); };
+  const { getIv } = useKktpIntervals(ctx.dbId);
 
   const getNilaiKehadiran = (siswaId) => {
     const att = (attendance||[]).filter(a => a.siswaId===siswaId);
@@ -5076,28 +7115,23 @@ const GradesSection = ({ students, grades, attendance, ctx, showToast }) => {
     }
   };
 
-  const handleFormatifChange = async (siswaId, tpId, value) => {
+  const handleNilaiTPBatch = async (updates) => {
     const mapelKey = `__formatif__${mapelAktif}`;
-    const existing = grades.find(g => g.siswaId===siswaId && g.mapel===mapelKey);
-    if (existing) {
-      await setDoc(doc(db,'users',ctx.dbId,'grades',existing.id), {[`tp_${tpId}`]:value}, {merge:true});
-    } else {
-      await setDoc(doc(db,'users',ctx.dbId,'grades',generateId()), {
-        siswaId, mapel:mapelKey, kelas:ctx.loggedInKelas, tahun:ctx.activeTahun, semester:ctx.activeSemester, [`tp_${tpId}`]:value
-      });
-    }
+    const bySiswa = {};
+    updates.forEach(u => { (bySiswa[u.siswaId] = bySiswa[u.siswaId] || {})[`${u.prefix || 'tp'}_${u.tpId}`] = u.value; });
+    await Promise.all(Object.entries(bySiswa).map(async ([siswaId, patch]) => {
+      const existing = grades.find(g => g.siswaId===siswaId && g.mapel===mapelKey);
+      if (existing) {
+        await setDoc(doc(db,'users',ctx.dbId,'grades',existing.id), patch, {merge:true});
+      } else {
+        await setDoc(doc(db,'users',ctx.dbId,'grades',generateId()), {
+          siswaId, mapel:mapelKey, kelas:ctx.loggedInKelas, tahun:ctx.activeTahun, semester:ctx.activeSemester, ...patch
+        });
+      }
+    }));
   };
 
-  const hitungNilaiAkhir = (g) => {
-    const {jumlahS, bobotS, bobotSAS} = nilaiSettings;
-    let sumS=0, cntS=0;
-    for (let n=1; n<=jumlahS; n++) { if(g[`s${n}`]){sumS+=Number(g[`s${n}`]);cntS++;} }
-    const avgS = cntS>0 ? sumS/cntS : 0;
-    const sas  = Number(g.sas||0);
-    if (avgS===0 && sas===0) return null;
-    if (sas===0) return Math.round(avgS);
-    return Math.round(avgS*(bobotS/100) + sas*(bobotSAS/100));
-  };
+  const hitungNilaiAkhir = (g) => hitungNilaiAkhirNS(g, nilaiSettings);
 
   const handleExport = () => {
     if (!students.length) return showToast('Tidak ada siswa','error');
@@ -5127,7 +7161,7 @@ const GradesSection = ({ students, grades, attendance, ctx, showToast }) => {
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <div className="flex gap-1 bg-white/20 p-1 rounded-xl">
-              {[{id:'sumatif',label:'📊 Sumatif'},{id:'formatif',label:'📋 Formatif'},{id:'kokurikuler',label:'🌱 Kokurikuler'}].map(t=>(
+              {[{id:'sumatif',label:'📊 Sumatif'},{id:'formatif',label:'🎯 Nilai TP'},{id:'kokurikuler',label:'🌱 Kokurikuler'},{id:'ekstra',label:'⚽ Ekstrakurikuler'}].map(t=>(
                 <button key={t.id} onClick={()=>setActiveTab(t.id)}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activeTab===t.id?'bg-white text-purple-800 shadow-sm':'text-white/70 hover:text-white'}`}>
                   {t.label}
@@ -5142,7 +7176,7 @@ const GradesSection = ({ students, grades, attendance, ctx, showToast }) => {
               <button onClick={handleExport} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm"><Download size={12}/> Export</button>
             </>}
             {activeTab==='formatif' && (
-              <button onClick={()=>{setShowTpModal(true);setTpEditId(null);setTpForm({nama:'',deskripsi:''}); }} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">+ Kelola TP</button>
+              <button onClick={()=>setShowTpModal(true)} className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">🎯 Kelola TP</button>
             )}
           </div>
         </div>
@@ -5263,129 +7297,26 @@ const GradesSection = ({ students, grades, attendance, ctx, showToast }) => {
         </div>
       )}
 
-      {/* ── TAB FORMATIF ── */}
+      {/* ── TAB NILAI TP ── */}
       {activeTab==='formatif' && (
-        <div className="space-y-3">
-          {tpList.length===0 ? (
-            <div className="bg-white rounded-2xl p-8 text-center border border-slate-100 shadow-sm">
-              <p className="text-slate-400 text-sm font-medium">Belum ada Tujuan Pembelajaran.</p>
-              <p className="text-slate-400 text-xs mt-1">Klik <b>+ Kelola TP</b> di header untuk menambahkan.</p>
-            </div>
-          ) : (
-            <>
-              <div className="bg-white rounded-2xl p-3 border border-slate-100 shadow-sm flex flex-wrap gap-2">
-                {tpList.map((tp,i)=>(
-                  <div key={tp.id} className="flex items-center gap-1.5 bg-purple-50 border border-purple-100 rounded-lg px-2.5 py-1 max-w-xs">
-                    <span className="text-xs font-black text-purple-700 shrink-0">TP{i+1}</span>
-                    <span className="text-xs text-purple-600 truncate">{tp.deskripsi ? (tp.deskripsi.length>40?tp.deskripsi.slice(0,40)+'…':tp.deskripsi) : '-'}</span>
-                    <button onClick={()=>{setTpEditId(tp.id);setTpForm({deskripsi:tp.deskripsi||''});setShowTpModal(true);}} className="text-purple-400 hover:text-purple-700 ml-1 shrink-0"><Edit2 size={10}/></button>
-                    <button onClick={()=>handleTpDelete(tp.id)} className="text-rose-400 hover:text-rose-600 shrink-0"><Trash2 size={10}/></button>
-                  </div>
-                ))}
-              </div>
-              <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left whitespace-nowrap">
-                    <thead>
-                      <tr className="bg-slate-800 text-slate-100 text-xs">
-                        <th className="p-2 font-bold border-r border-slate-700 w-8 text-center">No</th>
-                        <th className="p-2 font-bold border-r border-slate-700 min-w-[140px]">Nama Lengkap</th>
-                        {tpList.map((tp,i)=>(
-                          <th key={tp.id} className="p-2 font-bold border-r border-slate-700 text-center min-w-[70px] text-[10px] leading-tight" title={tp.deskripsi}>
-                            TP{i+1}
-                          </th>
-                        ))}
-                        <th className="p-2 font-bold text-center min-w-[200px] bg-slate-700 text-[10px]">Deskripsi Otomatis</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {students.map((s,idx)=>{
-                        const gf=grades.find(gd=>gd.siswaId===s.id&&gd.mapel===`__formatif__${mapelAktif}`)||{};
-                        const nilaiPerTP={};
-                        tpList.forEach(tp=>{nilaiPerTP[tp.id]=gf[`tp_${tp.id}`]||'';});
-                        const deskripsi=generateDeskripsiFormatif(tpList,nilaiPerTP);
-                        return (
-                          <tr key={s.id} className="border-b border-slate-50 hover:bg-slate-50 transition">
-                            <td className="p-1.5 text-center font-bold text-slate-400 text-xs border-r border-slate-100">{idx+1}</td>
-                            <td className="p-1.5 font-bold text-slate-800 text-xs border-r border-slate-100 max-w-[140px] truncate">{s.nama}</td>
-                            {tpList.map(tp=>{
-                              const val=nilaiPerTP[tp.id];
-                              return (
-                                <td key={tp.id} className="p-1 border-r border-slate-100 text-center">
-                                  <select value={val} onChange={e=>handleFormatifChange(s.id,tp.id,e.target.value)}
-                                    className={`w-full p-1 rounded text-[10px] font-bold outline-none border transition-all text-center ${
-                                      val==='SB'?'bg-emerald-50 border-emerald-200 text-emerald-700':
-                                      val==='B' ?'bg-blue-50 border-blue-200 text-blue-700':
-                                      val==='MB'?'bg-amber-50 border-amber-200 text-amber-700':
-                                      'bg-slate-50 border-slate-200 text-slate-400'}`}>
-                                    <option value="">—</option>
-                                    <option value="SB">SB</option>
-                                    <option value="B">B</option>
-                                    <option value="MB">MB</option>
-                                  </select>
-                                </td>
-                              );
-                            })}
-                            <td className="p-2 text-[10px] text-slate-600 leading-relaxed max-w-[220px] whitespace-normal">
-                              {deskripsi||<span className="text-slate-300 italic">Belum ada nilai</span>}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                      {!students.length&&<tr><td colSpan={tpList.length+3} className="p-6 text-center text-slate-400 text-xs">Belum ada data siswa.</td></tr>}
-                    </tbody>
-                  </table>
-                </div>
-                <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex flex-wrap gap-x-5 gap-y-1">
-                  <p className="text-[10px] text-slate-400">* <b>SB</b> = Sangat Baik &nbsp;·&nbsp; <b>B</b> = Baik &nbsp;·&nbsp; <b>MB</b> = Mulai Berkembang</p>
-                  <p className="text-[10px] text-slate-400">* Deskripsi: sebut TP tertinggi (SB) dan terendah (MB)</p>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
+        <NilaiTPPanel students={students} tpList={tpList}
+          getRecord={(siswaId)=>grades.find(gd=>gd.siswaId===siswaId&&gd.mapel===`__formatif__${mapelAktif}`)}
+          nilaiSettings={nilaiSettings} onChangeSettings={saveNilaiSettings}
+          onSetValues={handleNilaiTPBatch} onOpenKelola={()=>setShowTpModal(true)}
+          showToast={showToast} mapelLabel={mapelAktif} kktpMax={getIv(mapelAktif)[1]} tpNilaiAktif={tpNilaiAktif}
+          cbt={{ dbId: ctx.dbId, kelasLabel: ctx.loggedInKelas, semester: ctx.activeSemester, mapelDefault: mapelAktif, onSaveTpList: handleSaveTpList }} />
       )}
 
       {/* ── MODAL KELOLA TP ── */}
       {showTpModal && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={e=>e.target===e.currentTarget&&setShowTpModal(false)}>
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
-            <div className="p-4 flex items-center justify-between" style={{background:'linear-gradient(135deg,#5b21b6,#4338ca)'}}>
-              <h3 className="font-black text-white text-sm">🎯 Kelola TP — {mapelAktif}</h3>
-              <button onClick={()=>setShowTpModal(false)} className="text-white/70 hover:text-white"><X size={18}/></button>
-            </div>
-            <div className="p-4 space-y-3">
-              <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
-                <p className="text-xs font-black text-slate-600 uppercase tracking-wide">{tpEditId?'✏ Edit TP':'+ Tambah TP Baru'}</p>
-                <textarea placeholder="Deskripsi TP (cth: Ananda mampu memahami operasi bilangan bulat)" value={tpForm.deskripsi} onChange={e=>setTpForm(f=>({...f,deskripsi:e.target.value}))} rows={3}
-                  className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-purple-400 resize-none"/>
-                <p className="text-[10px] text-slate-400">* Deskripsi ini akan digunakan sebagai output otomatis di kolom deskripsi siswa.</p>
-                <div className="flex gap-2">
-                  <button onClick={handleTpSave} className="flex-1 bg-purple-700 text-white py-2 rounded-xl font-bold text-sm hover:bg-purple-800 transition">
-                    {tpEditId?'Simpan Perubahan':'+ Tambah TP'}
-                  </button>
-                  {tpEditId&&<button onClick={()=>{setTpEditId(null);setTpForm({deskripsi:''}); }} className="px-4 bg-slate-100 text-slate-600 py-2 rounded-xl font-bold text-sm hover:bg-slate-200 transition">Batal</button>}
-                </div>
-              </div>
-              <div className="space-y-1.5 max-h-64 overflow-y-auto">
-                {!tpList.length&&<p className="text-slate-400 text-xs text-center py-4">Belum ada TP.</p>}
-                {tpList.map((tp,i)=>(
-                  <div key={tp.id} className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2">
-                    <span className="text-xs font-black text-purple-700 bg-purple-50 px-2 py-0.5 rounded shrink-0">TP{i+1}</span>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-xs text-slate-700 leading-relaxed">{tp.deskripsi||<span className="italic text-slate-400">Belum ada deskripsi</span>}</p>
-                    </div>
-                    <button onClick={()=>{setTpEditId(tp.id);setTpForm({deskripsi:tp.deskripsi||''});}} className="p-1.5 text-blue-400 hover:bg-blue-50 rounded-lg transition shrink-0"><Edit2 size={13}/></button>
-                    <button onClick={()=>handleTpDelete(tp.id)} className="p-1.5 text-red-400 hover:bg-red-50 rounded-lg transition shrink-0"><Trash2 size={13}/></button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        <KelolaTPModal title={mapelAktif} tpList={tpList} onSaveList={handleSaveTpList}
+          onClose={()=>setShowTpModal(false)} showToast={showToast} />
       )}
       {activeTab==='kokurikuler' && (
         <KokurikulerSection students={students} ctx={ctx} showToast={showToast} />
+      )}
+      {activeTab==='ekstra' && (
+        <EkstrakurikulerSection students={students} ctx={ctx} showToast={showToast} />
       )}
     </div>
   );
@@ -5399,6 +7330,7 @@ const AttendanceSectionGuruMapel = ({ allStudentsByKelas, ctx, showToast, settin
   const [date, setDate] = useState(getTodayDate());
   const [exportMonth, setExportMonth] = useState(getTodayDate().substring(5, 7));
   const [exportYear, setExportYear] = useState(getTodayDate().substring(0, 4));
+  const [showRekap, setShowRekap] = useState(false);
 
   const students = (allStudentsByKelas[viewKelas] || [])
     .filter(s => s.tahun === ctx.activeTahun)
@@ -5630,9 +7562,9 @@ const AttendanceSectionGuruMapel = ({ allStudentsByKelas, ctx, showToast, settin
   return (
     <div className="max-w-5xl mx-auto space-y-4 animate-fade-in">
 
-      {/* ── HEADER — identik guru kelas + selector kelas ── */}
+      {/* ── HEADER — selector kelas + tanggal presensi + download rekap ── */}
       <div className="rounded-2xl p-3 md:p-4 flex flex-col gap-3" style={{background:'linear-gradient(135deg,#5b21b6 0%,#6d28d9 55%,#4338ca 100%)'}}>
-        {/* Baris 1: Judul + selector kelas + tombol aksi */}
+        {/* Baris 1: Judul + selector kelas + tanggal presensi */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
           <div>
             <h2 className="text-base font-black text-white">Presensi {mapelGuru} — {viewKelas}</h2>
@@ -5643,42 +7575,41 @@ const AttendanceSectionGuruMapel = ({ allStudentsByKelas, ctx, showToast, settin
               className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
               {KELAS_OPTIONS.map(k => <option key={k} value={k} style={{background:'#5b21b6'}}>{k}</option>)}
             </select>
-            <button onClick={handleHadirSemua}
-              className="flex items-center gap-1 bg-emerald-400 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-emerald-500 transition shadow-sm">
-              <CheckSquare size={12}/> Hadir Semua
-            </button>
-            <button onClick={handleBatalHadirSemua}
-              className="flex items-center gap-1 bg-white/20 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-white/30 transition">
-              <X size={12}/> Batalkan
-            </button>
+            <span className="text-xs font-bold text-purple-100">📅 Tanggal Presensi</span>
+            <input type="date" value={date} onChange={e => setDate(e.target.value)} style={{colorScheme:'dark'}}
+              className="bg-white/20 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold text-xs outline-none focus:ring-2 focus:ring-white/60" />
           </div>
         </div>
-        {/* Baris 2: Export controls */}
+        {/* Baris 2: Download rekap (pilihan bulan/tahun/format ada di jendela) */}
         <div className="flex items-center gap-1.5 flex-wrap">
-          <select value={exportMonth} onChange={e => setExportMonth(e.target.value)}
-            className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {Array.from({length:12},(_,i)=>{const m=(i+1).toString().padStart(2,'0'); return <option key={m} value={m} style={{background:'#5b21b6'}}>{new Date(2000,i,1).toLocaleString('id-ID',{month:'long'})}</option>;})}
-          </select>
-          <select value={exportYear} onChange={e => setExportYear(e.target.value)}
-            className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {[2025,2026,2027,2028,2029,2030,2031].map(y => <option key={y} value={y} style={{background:'#5b21b6'}}>{y}</option>)}
-          </select>
-          <button onClick={handleExport}
+          <button onClick={() => setShowRekap(true)}
             className="flex items-center gap-1 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">
-            <Download size={12}/> PDF
-          </button>
-          <button onClick={handleExportSemester}
-            className="flex items-center gap-1 bg-white/20 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-white/30 transition">
-            <Download size={12}/> XLSX
+            <Download size={12}/> Download Rekap
           </button>
         </div>
+        <RekapDownloadModal
+          isOpen={showRekap} onClose={() => setShowRekap(false)}
+          title={`Download Rekap Presensi — ${viewKelas}`}
+          month={exportMonth} setMonth={setExportMonth}
+          year={exportYear} setYear={setExportYear}
+          onPdf={handleExport} onXlsx={handleExportSemester}
+          note={`PDF mengikuti bulan & tahun yang dipilih. XLSX berisi rekap satu semester (${ctx.activeSemester} ${ctx.activeTahun}).`}
+        />
       </div>
 
-      {/* ── Pilih tanggal ── */}
+      {/* ── Presensi cepat: Hadir Semua / Batalkan ── */}
       <div className="bg-white rounded-2xl px-4 py-2.5 border border-purple-100 flex items-center justify-between shadow-sm">
-        <p className="text-xs font-bold text-slate-500">📅 Tanggal Presensi</p>
-        <input type="date" value={date} onChange={e => setDate(e.target.value)}
-          className="bg-purple-50 border border-purple-200 text-purple-900 px-3 py-1.5 rounded-xl font-bold text-xs outline-none focus:ring-2 focus:ring-purple-400" />
+        <p className="text-xs font-bold text-slate-500">✅ Presensi Cepat</p>
+        <div className="flex items-center gap-1.5">
+          <button onClick={handleHadirSemua}
+            className="flex items-center gap-1 bg-emerald-500 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-emerald-600 transition shadow-sm">
+            <CheckSquare size={12}/> Hadir Semua
+          </button>
+          <button onClick={handleBatalHadirSemua}
+            className="flex items-center gap-1 bg-slate-100 border border-slate-200 text-slate-600 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-slate-200 transition">
+            <X size={12}/> Batalkan
+          </button>
+        </div>
       </div>
 
       {/* ── Banner status kalender — identik guru kelas ── */}
@@ -5876,6 +7807,7 @@ const JournalSectionGuruMapel = ({ journals, allStudentsByKelas, allAttendanceBy
   const [viewKelas, setViewKelas] = useState('Semua');
   const [exportMonth, setExportMonth] = useState(getTodayDate().substring(5,7));
   const [exportYear, setExportYear] = useState(getTodayDate().substring(0,4));
+  const [showRekap, setShowRekap] = useState(false);
   const [showModal, setShowModal] = useState(false);
 
   const normalizeKelas = (val) => {
@@ -6131,18 +8063,24 @@ const JournalSectionGuruMapel = ({ journals, allStudentsByKelas, allAttendanceBy
           <button onClick={() => setShowModal(true)} className="flex items-center gap-1.5 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition shadow-sm">
             <Edit2 size={13}/> + Tambah Jurnal
           </button>
-          <select value={exportKelas} onChange={e=>setExportKelas(e.target.value)} className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {KELAS_OPTIONS.map(k=><option key={k} value={k} style={{background:'#5b21b6'}}>{k}</option>)}
-          </select>
-          <select value={exportMonth} onChange={e=>setExportMonth(e.target.value)} className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {Array.from({length:12},(_,i)=>{const m=(i+1).toString().padStart(2,'0');return <option key={m} value={m} style={{background:'#5b21b6'}}>{new Date(2000,i,1).toLocaleString('id-ID',{month:'long'})}</option>})}
-          </select>
-          <select value={exportYear} onChange={e=>setExportYear(e.target.value)} className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-            {[2025,2026,2027,2028,2029,2030,2031].map(y=><option key={y} value={y} style={{background:'#5b21b6'}}>{y}</option>)}
-          </select>
-          <button onClick={handleExportJurnal} className="flex items-center gap-1.5 text-xs text-white font-bold bg-white/20 border border-white/30 px-3 py-1.5 rounded-xl hover:bg-white/30 transition">
-            <Download size={13}/> PDF
+          <button onClick={() => setShowRekap(true)} className="flex items-center gap-1.5 text-xs text-white font-bold bg-white/20 border border-white/30 px-3 py-1.5 rounded-xl hover:bg-white/30 transition">
+            <Download size={13}/> Download Rekap
           </button>
+          <RekapDownloadModal
+            isOpen={showRekap} onClose={() => setShowRekap(false)}
+            title="Download Rekap Jurnal Mengajar"
+            month={exportMonth} setMonth={setExportMonth}
+            year={exportYear} setYear={setExportYear}
+            onPdf={handleExportJurnal}
+            extra={
+              <div>
+                <label className="block text-xs font-bold text-slate-500 mb-1">Kelas</label>
+                <select value={exportKelas} onChange={e=>setExportKelas(e.target.value)} className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-500">
+                  {KELAS_OPTIONS.map(k=><option key={k} value={k}>{k}</option>)}
+                </select>
+              </div>
+            }
+          />
         </div>
       </div>
 
@@ -6225,31 +8163,23 @@ const JournalSectionGuruMapel = ({ journals, allStudentsByKelas, allAttendanceBy
 // GURU MAPEL — REKAP NILAI LENGKAP (setara guru kelas)
 // Tab: Sumatif | Formatif TP | Kokurikuler
 // ==========================================
-const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, mapelGuru }) => {
+const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, mapelGuru, tpNilaiAktif }) => {
   const [kelasAktif, setKelasAktif] = useState(KELAS_OPTIONS[0]);
   const [activeTab, setActiveTab] = useState('sumatif'); // 'sumatif' | 'formatif' | 'kokurikuler'
   const [tpList, setTpList] = useState([]);
   const [nilaiSettings, setNilaiSettings] = useState({ jumlahS: 4, bobotS: 70, bobotSAS: 30 });
   const [showTpModal, setShowTpModal] = useState(false);
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
-  const [tpForm, setTpForm] = useState({ deskripsi: '' });
-  const [tpEditId, setTpEditId] = useState(null);
 
   // Key unik per mapel + kelas agar tidak tabrakan
   const settingsKey = `${mapelGuru.replace(/\s/g,'_')}_${kelasAktif.replace(' ','_')}`;
 
   React.useEffect(() => {
     if (!ctx.dbId) return;
-    const unsub1 = onSnapshot(doc(db,'users',ctx.dbId,'data',`tpSettings_mapel_${settingsKey}`), snap => {
-      setTpList(snap.exists() ? (snap.data().list||[]) : []);
-    });
-    const unsub2 = onSnapshot(doc(db,'users',ctx.dbId,'data',`nilaiSettings_mapel_${settingsKey}`), snap => {
-      setNilaiSettings(snap.exists()
-        ? { jumlahS: snap.data().jumlahS??4, bobotS: snap.data().bobotS??70, bobotSAS: snap.data().bobotSAS??30 }
-        : { jumlahS:4, bobotS:70, bobotSAS:30 });
-    });
+    const unsub1 = subscribeSemDoc(ctx.dbId, `tpSettings_mapel_${settingsKey}`, ctx.activeSemester, d => setTpList(d ? (d.list||[]) : []));
+    const unsub2 = subscribeSemDoc(ctx.dbId, `nilaiSettings_mapel_${settingsKey}`, ctx.activeSemester, d => setNilaiSettings(nsFromDoc(d)));
     return () => { unsub1(); unsub2(); };
-  }, [ctx.dbId, settingsKey]);
+  }, [ctx.dbId, settingsKey, ctx.activeSemester]);
 
   const students = (allStudentsByKelas[kelasAktif]||[])
     .filter(s=>s.tahun===ctx.activeTahun)
@@ -6261,24 +8191,13 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
 
   const saveNilaiSettings = async (ns) => {
     setNilaiSettings(ns);
-    await setDoc(doc(db,'users',ctx.dbId,'data',`nilaiSettings_mapel_${settingsKey}`), ns, {merge:true});
+    await setDoc(semDocRef(ctx.dbId, `nilaiSettings_mapel_${settingsKey}`, ctx.activeSemester), ns, {merge:true});
   };
   const saveTpList = async (list) => {
     setTpList(list);
-    await setDoc(doc(db,'users',ctx.dbId,'data',`tpSettings_mapel_${settingsKey}`), {list});
+    await setDoc(semDocRef(ctx.dbId, `tpSettings_mapel_${settingsKey}`, ctx.activeSemester), {list});
   };
-  const handleTpSave = async () => {
-    if (!tpForm.deskripsi.trim()) return showToast('Deskripsi TP wajib diisi','error');
-    const newList = tpEditId
-      ? tpList.map(tp => tp.id===tpEditId ? {...tp, deskripsi:tpForm.deskripsi.trim()} : tp)
-      : [...tpList, {id:'tp_'+generateId(), deskripsi:tpForm.deskripsi.trim()}];
-    await saveTpList(newList);
-    setShowTpModal(false); setTpForm({deskripsi:''}); setTpEditId(null);
-    showToast(tpEditId ? 'TP diperbarui' : 'TP ditambahkan');
-  };
-  const handleTpDelete = async (id) => { await saveTpList(tpList.filter(tp=>tp.id!==id)); showToast('TP dihapus'); };
-
-  const handleGradeChange = async (siswaId, field, value) => {
+    const handleGradeChange = async (siswaId, field, value) => {
     const existing = kelasGrades.find(g=>g.siswaId===siswaId);
     if (existing) {
       await setDoc(doc(db,'users',ctx.dbId,'grades',existing.id),{[field]:value},{merge:true});
@@ -6290,48 +8209,32 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
     }
   };
 
-  const handleFormatifChange = async (siswaId, tpId, value) => {
+  const handleNilaiTPBatch = async (updates) => {
     const mapelKey = `__formatif__mapel__${mapelGuru}`;
-    const existing = kelasFormatif.find(g=>g.siswaId===siswaId);
-    if (existing) {
-      await setDoc(doc(db,'users',ctx.dbId,'grades',existing.id),{[`tp_${tpId}`]:value},{merge:true});
-    } else {
-      await setDoc(doc(db,'users',ctx.dbId,'grades',generateId()),{
-        siswaId, mapel:mapelKey, kelas:kelasAktif,
-        tahun:ctx.activeTahun, semester:ctx.activeSemester, [`tp_${tpId}`]:value
-      });
-    }
+    const bySiswa = {};
+    updates.forEach(u => { (bySiswa[u.siswaId] = bySiswa[u.siswaId] || {})[`${u.prefix || 'tp'}_${u.tpId}`] = u.value; });
+    await Promise.all(Object.entries(bySiswa).map(async ([siswaId, patch]) => {
+      const existing = kelasFormatif.find(g=>g.siswaId===siswaId);
+      if (existing) {
+        await setDoc(doc(db,'users',ctx.dbId,'grades',existing.id), patch, {merge:true});
+      } else {
+        await setDoc(doc(db,'users',ctx.dbId,'grades',generateId()),{
+          siswaId, mapel:mapelKey, kelas:kelasAktif,
+          tahun:ctx.activeTahun, semester:ctx.activeSemester, ...patch
+        });
+      }
+    }));
   };
+
+  const handleSaveTpList = async (list) => { await saveTpList(list); };
+  const { getIv } = useKktpIntervals(ctx.dbId);
 
   const {jumlahS, bobotS, bobotSAS} = nilaiSettings;
   const sNums = Array.from({length:jumlahS},(_,i)=>i+1);
 
-  const hitungNilaiAkhir = (g) => {
-    let sumS=0, cntS=0;
-    for (let n=1; n<=jumlahS; n++) { if(g[`s${n}`]){sumS+=Number(g[`s${n}`]);cntS++;} }
-    const avgS = cntS>0 ? sumS/cntS : 0;
-    const sas  = Number(g.sas||0);
-    if (avgS===0 && sas===0) return null;
-    if (sas===0) return Math.round(avgS);
-    return Math.round(avgS*(bobotS/100) + sas*(bobotSAS/100));
-  };
+  const hitungNilaiAkhir = (g) => hitungNilaiAkhirNS(g, nilaiSettings);
 
-  const generateDeskFormatif = (nilaiPerTP) => {
-    const filled = tpList.filter(tp => nilaiPerTP[`tp_${tp.id}`]);
-    if (!filled.length) return '';
-    const sbList = tpList.filter(tp => nilaiPerTP[`tp_${tp.id}`]==='SB');
-    const mbList = tpList.filter(tp => nilaiPerTP[`tp_${tp.id}`]==='MB');
-    const bList  = tpList.filter(tp => nilaiPerTP[`tp_${tp.id}`]==='B');
-    if (sbList.length===filled.length) return sbList.map(tp=>tp.deskripsi).join(' ');
-    if (mbList.length===filled.length) return mbList.map(tp=>`Ananda masih perlu bimbingan: ${tp.deskripsi}`).join(' ');
-    const tertinggi = sbList.length>0?sbList:bList;
-    const parts = [];
-    if (tertinggi.length) parts.push(tertinggi.map(tp=>tp.deskripsi).join(' '));
-    if (mbList.length) parts.push(`Namun masih perlu bimbingan: ${mbList.map(tp=>tp.deskripsi).join(', ')}.`);
-    return parts.join(' ');
-  };
-
-  const handleExport = () => {
+    const handleExport = () => {
     if (!students.length) return showToast('Tidak ada siswa','error');
     const rows = students.map((s,i) => {
       const g = kelasGrades.find(gd=>gd.siswaId===s.id)||{};
@@ -6345,7 +8248,7 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
 
   const TABS = [
     { id:'sumatif',    label:'📊 Sumatif' },
-    { id:'formatif',   label:'📝 Formatif TP' },
+    { id:'formatif',   label:'🎯 Nilai TP' },
     { id:'kokurikuler',label:'🎯 Kokurikuler' },
   ];
 
@@ -6410,13 +8313,47 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
               <input type="number" min="0" max="100" value={bobotSAS} onChange={e=>saveNilaiSettings({...nilaiSettings,bobotSAS:Number(e.target.value)})} className="w-full border border-slate-200 rounded-xl p-2 text-sm outline-none focus:ring-2 focus:ring-purple-400 bg-slate-50"/>
             </div>
           </div>
-          <p className="text-[10px] text-slate-400 mt-2">Nilai Akhir = (rata-rata S × {bobotS}%) + (SAS × {bobotSAS}%)</p>
+          <p className="text-[10px] text-slate-400 mt-2">Nilai Akhir = (rata-rata S × {bobotS}%) + (SAS × {bobotSAS}%). Jika hanya S atau hanya SAS yang terisi, nilai akhir = 100% dari yang terisi.</p>
         </div>
       )}
 
       {/* ── TAB SUMATIF ── */}
       {activeTab==='sumatif' && (
         <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
+          {/* Paste zone — 1 kolom (sama seperti guru kelas) */}
+          <div className="px-4 pt-3 pb-3 flex items-center gap-2 flex-wrap border-b border-slate-100 bg-slate-50">
+            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wide">📋 Paste kolom:</span>
+            <select
+              id="pasteTargetColMapel"
+              className="border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-purple-400 bg-white"
+              defaultValue="s1"
+            >
+              {sNums.map(n => <option key={n} value={`s${n}`}>S{n}</option>)}
+              <option value="sas">SAS</option>
+            </select>
+            <div
+              onPaste={(e) => {
+                e.preventDefault();
+                const field = document.getElementById('pasteTargetColMapel').value;
+                const text = e.clipboardData.getData('text/plain');
+                if (!text.trim()) return;
+                const vals = text.trim().split('\n').map(r => r.split('\t')[0].trim().replace(',', '.'));
+                let updated = 0;
+                vals.forEach((raw, ri) => {
+                  if (ri >= students.length) return;
+                  const v = parseFloat(raw);
+                  if (isNaN(v) || v < 0 || v > 100) return;
+                  handleGradeChange(students[ri].id, field, String(v));
+                  updated++;
+                });
+                showToast(`${updated} nilai berhasil di-paste ✓`);
+              }}
+              tabIndex={0}
+              className="flex-1 min-w-[160px] border-2 border-dashed border-purple-200 rounded-xl px-3 py-2 text-[11px] text-slate-400 text-center cursor-pointer hover:border-purple-400 hover:bg-purple-50 focus:border-purple-500 focus:bg-purple-50 focus:text-purple-600 outline-none transition"
+            >
+              Klik di sini → Ctrl+V
+            </div>
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left whitespace-nowrap">
               <thead>
@@ -6463,71 +8400,19 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
             </table>
           </div>
           <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100">
-            <p className="text-[10px] text-slate-400">* S=Sumatif Lingkup Materi · SAS=Sumatif Akhir Semester · Nilai Akhir = S({bobotS}%) + SAS({bobotSAS}%)</p>
+            <p className="text-[10px] text-slate-400">* S=Sumatif Lingkup Materi · SAS=Sumatif Akhir Semester · Nilai Akhir = S({bobotS}%) + SAS({bobotSAS}%); jika hanya S atau hanya SAS terisi = 100% yang terisi</p>
           </div>
         </div>
       )}
 
-      {/* ── TAB FORMATIF TP ── */}
+      {/* ── TAB NILAI TP ── */}
       {activeTab==='formatif' && (
-        <>
-          {!tpList.length ? (
-            <div className="bg-white rounded-2xl border border-slate-100 p-8 text-center">
-              <p className="text-slate-400 text-sm mb-3">Belum ada Tujuan Pembelajaran untuk {mapelGuru} – {kelasAktif}.</p>
-              <button onClick={()=>setShowTpModal(true)} className="bg-purple-700 text-white px-5 py-2 rounded-xl font-bold text-sm hover:bg-purple-800 transition">+ Tambah TP</button>
-            </div>
-          ) : (
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left whitespace-nowrap">
-                  <thead>
-                    <tr className="bg-slate-800 text-white text-xs">
-                      <th className="p-2 font-bold border-r border-slate-700 w-8 text-center">No</th>
-                      <th className="p-2 font-bold border-r border-slate-700 min-w-[160px]">Nama</th>
-                      {tpList.map((tp,i)=>(
-                        <th key={tp.id} className="p-2 text-center border-r border-slate-700 min-w-[60px]">
-                          <span className="block text-[10px] font-bold">TP{i+1}</span>
-                          <span className="block text-[9px] text-slate-300 font-normal max-w-[80px] truncate" title={tp.deskripsi}>{tp.deskripsi.slice(0,20)}</span>
-                        </th>
-                      ))}
-                      <th className="p-2 font-bold text-center min-w-[200px]">Deskripsi Auto</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {students.map((s,idx)=>{
-                      const fRec = kelasFormatif.find(g=>g.siswaId===s.id)||{};
-                      const deskripsi = generateDeskFormatif(fRec);
-                      return (
-                        <tr key={s.id} className="border-b border-slate-50 hover:bg-slate-50 transition">
-                          <td className="p-1.5 text-center font-bold text-slate-400 text-xs border-r border-slate-100">{idx+1}</td>
-                          <td className="p-1.5 font-bold text-slate-800 text-xs border-r border-slate-100 truncate max-w-[160px]">{s.nama}</td>
-                          {tpList.map(tp=>(
-                            <td key={tp.id} className="p-1 border-r border-slate-100 text-center">
-                              <select value={fRec[`tp_${tp.id}`]||''} onChange={e=>handleFormatifChange(s.id,tp.id,e.target.value)}
-                                className="w-14 p-1 text-center bg-slate-50 border border-slate-200 rounded text-xs font-bold outline-none focus:ring-1 focus:ring-purple-400">
-                                <option value="">-</option>
-                                <option value="SB">SB</option>
-                                <option value="B">B</option>
-                                <option value="MB">MB</option>
-                              </select>
-                            </td>
-                          ))}
-                          <td className="p-2 text-[10px] text-slate-600 leading-relaxed max-w-[220px] whitespace-normal">
-                            {deskripsi||<span className="text-slate-300 italic">Belum ada nilai</span>}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                    {!students.length&&<tr><td colSpan={tpList.length+3} className="p-6 text-center text-slate-400 text-xs">Belum ada data siswa.</td></tr>}
-                  </tbody>
-                </table>
-              </div>
-              <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100">
-                <p className="text-[10px] text-slate-400">* SB=Sangat Baik · B=Baik · MB=Mulai Berkembang</p>
-              </div>
-            </div>
-          )}
-        </>
+        <NilaiTPPanel students={students} tpList={tpList}
+          getRecord={(siswaId)=>kelasFormatif.find(g=>g.siswaId===siswaId)}
+          nilaiSettings={nilaiSettings} onChangeSettings={saveNilaiSettings}
+          onSetValues={handleNilaiTPBatch} onOpenKelola={()=>setShowTpModal(true)}
+          showToast={showToast} mapelLabel={`${mapelGuru} – ${kelasAktif}`} kktpMax={getIv(mapelGuru)[1]} tpNilaiAktif={tpNilaiAktif}
+          cbt={{ dbId: ctx.dbId, kelasLabel: kelasAktif, semester: ctx.activeSemester, mapelDefault: mapelGuru, onSaveTpList: handleSaveTpList }} />
       )}
 
       {/* ── TAB KOKURIKULER ── */}
@@ -6537,38 +8422,8 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
 
       {/* ── MODAL KELOLA TP ── */}
       {showTpModal && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={e=>e.target===e.currentTarget&&setShowTpModal(false)}>
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
-            <div className="p-4 flex items-center justify-between" style={{background:'linear-gradient(135deg,#5b21b6,#4338ca)'}}>
-              <h3 className="font-black text-white text-sm">🎯 Kelola TP — {mapelGuru} · {kelasAktif}</h3>
-              <button onClick={()=>setShowTpModal(false)} className="text-white/70 hover:text-white"><X size={18}/></button>
-            </div>
-            <div className="p-4 space-y-3">
-              <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
-                <p className="text-xs font-black text-slate-600 uppercase tracking-wide">{tpEditId?'✏ Edit TP':'+ Tambah TP Baru'}</p>
-                <textarea placeholder="Deskripsi TP (cth: Ananda mampu memahami materi...)" value={tpForm.deskripsi} onChange={e=>setTpForm(f=>({...f,deskripsi:e.target.value}))} rows={3}
-                  className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-purple-400 resize-none"/>
-                <div className="flex gap-2">
-                  <button onClick={handleTpSave} className="flex-1 bg-purple-700 text-white py-2 rounded-xl font-bold text-sm hover:bg-purple-800 transition">
-                    {tpEditId?'Simpan Perubahan':'+ Tambah TP'}
-                  </button>
-                  {tpEditId&&<button onClick={()=>{setTpEditId(null);setTpForm({deskripsi:''}); }} className="px-4 bg-slate-100 text-slate-600 py-2 rounded-xl font-bold text-sm hover:bg-slate-200 transition">Batal</button>}
-                </div>
-              </div>
-              <div className="space-y-1.5 max-h-64 overflow-y-auto">
-                {!tpList.length&&<p className="text-slate-400 text-xs text-center py-4">Belum ada TP.</p>}
-                {tpList.map((tp,i)=>(
-                  <div key={tp.id} className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2">
-                    <span className="text-xs font-black text-purple-700 bg-purple-50 px-2 py-0.5 rounded shrink-0">TP{i+1}</span>
-                    <p className="flex-1 text-xs text-slate-700 leading-relaxed min-w-0">{tp.deskripsi}</p>
-                    <button onClick={()=>{setTpEditId(tp.id);setTpForm({deskripsi:tp.deskripsi||''});}} className="p-1.5 text-blue-400 hover:bg-blue-50 rounded-lg transition shrink-0"><Edit2 size={13}/></button>
-                    <button onClick={()=>handleTpDelete(tp.id)} className="p-1.5 text-red-400 hover:bg-red-50 rounded-lg transition shrink-0"><Trash2 size={13}/></button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        <KelolaTPModal title={`${mapelGuru} · ${kelasAktif}`} tpList={tpList} onSaveList={handleSaveTpList}
+          onClose={()=>setShowTpModal(false)} showToast={showToast} />
       )}
     </div>
   );
@@ -6725,6 +8580,31 @@ const SettingsSection = ({ settings, profile, ctx, showToast }) => {
 
       </div>
 
+      {/* Penilaian TP — opsi input nilai angka / CBT */}
+      <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <h3 className="font-bold text-slate-800">Nilai TP: input nilai angka &amp; CBT</h3>
+            <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+              Bawaan: Nilai TP diisi dengan <b>mencentang TP tinggi dan TP rendah</b> tiap siswa. Aktifkan opsi ini bila Anda ingin memakai
+              <b> nilai angka per TP</b> atau <b>menarik nilai dari CBT</b>. Setelah aktif, di menu Rekap Nilai → Nilai TP muncul pilihan mode Centang atau Input Nilai/CBT.
+            </p>
+          </div>
+          <button type="button" role="switch" aria-checked={!!localSettings.tpNilaiAktif}
+            onClick={async () => {
+              const v = !localSettings.tpNilaiAktif;
+              setLocalSettings(prev => ({ ...prev, tpNilaiAktif: v }));
+              try {
+                await setDoc(doc(db, 'users', ctx.dbId, 'data', 'settings'), { tpNilaiAktif: v }, { merge: true });
+                showToast(v ? 'Input nilai angka & CBT diaktifkan' : 'Kembali ke mode centang TP');
+              } catch (err) { showToast('Gagal menyimpan pengaturan', 'error'); }
+            }}
+            className={`shrink-0 w-12 h-7 rounded-full transition relative ${localSettings.tpNilaiAktif ? 'bg-purple-700' : 'bg-slate-300'}`}>
+            <span className={`absolute top-0.5 w-6 h-6 bg-white rounded-full shadow transition-all ${localSettings.tpNilaiAktif ? 'left-[22px]' : 'left-0.5'}`}></span>
+          </button>
+        </div>
+      </div>
+
       <div className="flex justify-end">
         <button onClick={handleSave} className="bg-purple-700 text-white px-8 py-3.5 rounded-xl font-bold hover:bg-purple-800 transition shadow-lg shadow-purple-200 flex items-center gap-2">
           <Check size={20}/> Simpan Semua Pengaturan
@@ -6750,15 +8630,25 @@ const BUKU_INDUK_MAPEL = [
   { key: 'Bahasa Madura',        label: 'Bahasa Madura' },
 ];
 
-const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profile, settings }) => {
+const BI_SEMESTER = [
+  { key: 'Ganjil', no: '1', label: 'Semester 1 (Ganjil)' },
+  { key: 'Genap',  no: '2', label: 'Semester 2 (Genap)' },
+];
+
+const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanceTahun, ctx, showToast, profile, settings }) => {
   const [mapelGrades, setMapelGrades] = useState({});
   const [nilaiSettingsMap, setNilaiSettingsMap] = useState({});
   const [selectedSiswa, setSelectedSiswa] = useState(null);
+  const [reviewSiswa, setReviewSiswa] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [tanggalBuku, setTanggalBuku] = useState(getTodayDate());
 
+  // Nilai & absensi KEDUA semester pada tahun ajaran aktif (App hanya mengirim semester aktif lewat grades/attendance)
+  const gradesSemua = gradesTahun || grades || [];
+  const attendanceSemua = attendanceTahun || attendance || [];
+
   // Koding dan Kecerdasan Artifisial hanya untuk guru kelas 5 dan kelas 6
-  const isKelas5Atau6 = ctx.loggedInKelas === 'Kelas 5' || ctx.loggedInKelas === 'Kelas 6';
+  const isKelas5Atau6 = isKelasAtas(ctx.loggedInKelas);
   const bukuIndukMapelList = React.useMemo(() => (
     isKelas5Atau6
       ? [...BUKU_INDUK_MAPEL, { key: 'Koding dan Kecerdasan Artifisial', label: 'Koding dan Kecerdasan Artifisial' }]
@@ -6768,71 +8658,80 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
   const EXTERNAL_DBIDS = ['db_guru_pai', 'db_guru_pjok', 'db_guru_bahasa_inggris'];
   const MAPEL_DBID_BY_KEY = { PAI: 'db_guru_pai', PJOK: 'db_guru_pjok', 'Bahasa Inggris': 'db_guru_bahasa_inggris' };
 
-  // Ambil nilai dari guru mapel (PAI, PJOK, Bahasa Inggris) untuk kelas ini
-  useEffect(() => {
-    const unsubs = EXTERNAL_DBIDS.map(extDbId =>
-      onSnapshot(collection(db, 'users', extDbId, 'grades'), snap => {
-        const recs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        setMapelGrades(prev => ({ ...prev, [extDbId]: recs }));
-      })
-    );
-    return () => unsubs.forEach(u => u());
-  }, []);
+  // Ambil nilai dari guru mapel (PAI, PJOK, Bahasa Inggris) — HEMAT: hanya kelas & tahun ini, diambil sekali
+  // saat menu dibuka (bukan memantau seluruh koleksi). Tombol "Muat ulang nilai mapel" untuk memperbarui.
+  const [memuatMapel, setMemuatMapel] = useState(false);
+  const muatNilaiMapel = React.useCallback(async () => {
+    setMemuatMapel(true);
+    try {
+      const hasil = {};
+      await Promise.all(EXTERNAL_DBIDS.map(async extDbId => {
+        const snap = await getDocs(query(collection(db, 'users', extDbId, 'grades'), where('kelas', '==', ctx.loggedInKelas), where('tahun', '==', ctx.activeTahun)));
+        hasil[extDbId] = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      }));
+      setMapelGrades(hasil);
+    } catch (err) { console.log('Gagal memuat nilai mapel:', err && err.message); }
+    setMemuatMapel(false);
+  }, [ctx.loggedInKelas, ctx.activeTahun]);
+  useEffect(() => { muatNilaiMapel(); }, [muatNilaiMapel]);
 
-  // Ambil pengaturan bobot nilai (jumlahS, bobotS, bobotSAS) untuk setiap mapel
-  // Guru kelas -> key: nilaiSettings_{Mapel}; Guru mapel -> key: nilaiSettings_mapel_{Mapel}_{Kelas}
+  // Pengaturan bobot nilai (jumlahS, bobotS, bobotSAS) tiap mapel — terpisah per semester
   useEffect(() => {
     if (!ctx.dbId) return;
     const unsubs = [];
     bukuIndukMapelList.forEach(m => {
-      if (m.external) {
-        const settingsKey = `${m.key.replace(/\s/g,'_')}_${ctx.loggedInKelas.replace(' ','_')}`;
-        unsubs.push(onSnapshot(doc(db, 'users', MAPEL_DBID_BY_KEY[m.key], 'data', `nilaiSettings_mapel_${settingsKey}`), snap => {
-          setNilaiSettingsMap(prev => ({ ...prev, [m.key]: snap.exists()
-            ? { jumlahS: snap.data().jumlahS??4, bobotS: snap.data().bobotS??70, bobotSAS: snap.data().bobotSAS??30 }
-            : { jumlahS:4, bobotS:70, bobotSAS:30 } }));
-        }));
-      } else {
-        unsubs.push(onSnapshot(doc(db, 'users', ctx.dbId, 'data', `nilaiSettings_${m.key.replace(/\s/g,'_')}`), snap => {
-          setNilaiSettingsMap(prev => ({ ...prev, [m.key]: snap.exists()
-            ? { jumlahS: snap.data().jumlahS??4, bobotS: snap.data().bobotS??70, bobotSAS: snap.data().bobotSAS??30 }
-            : { jumlahS:4, bobotS:70, bobotSAS:30 } }));
-        }));
-      }
+      BI_SEMESTER.forEach(sm => {
+        const mapKey = `${m.key}__${sm.key}`;
+        const onData = d => setNilaiSettingsMap(prev => ({ ...prev, [mapKey]: nsFromDoc(d) }));
+        if (m.external) {
+          const settingsKey = `${m.key.replace(/\s/g,'_')}_${ctx.loggedInKelas.replace(' ','_')}`;
+          unsubs.push(subscribeSemDoc(MAPEL_DBID_BY_KEY[m.key], `nilaiSettings_mapel_${settingsKey}`, sm.key, onData));
+        } else {
+          unsubs.push(subscribeSemDoc(ctx.dbId, `nilaiSettings_${m.key.replace(/\s/g,'_')}`, sm.key, onData));
+        }
+      });
     });
     return () => unsubs.forEach(u => u());
   }, [ctx.dbId, ctx.loggedInKelas, bukuIndukMapelList]);
 
-  // Gabungkan nilai lokal (guru kelas) + nilai dari guru mapel
+  // ===== Data tambahan: kokurikuler & ekstrakurikuler (kedua semester) =====
+  const [temaKoku, setTemaKoku] = useState([]);
+  const [nilaiKoku, setNilaiKoku] = useState([]);
+  const [kegBersama, setKegBersama] = useState([]);
+  const [ekstraSem, setEkstraSem] = useState({ Ganjil: { kegiatan: [], nilai: {} }, Genap: { kegiatan: [], nilai: {} } });
+  const [cetakIdentitas, setCetakIdentitas] = useState(true);
+  const [cetakRekap, setCetakRekap] = useState(true);
+  const [printing, setPrinting] = useState(false);
+
+  useEffect(() => {
+    if (!ctx.dbId) return;
+    const u1 = onSnapshot(doc(db, 'users', ctx.dbId, 'data', 'kokurikuler_tema'), snap => setTemaKoku(snap.exists() ? (snap.data().list || []) : []));
+    const u2 = onSnapshot(doc(db, 'users', ctx.dbId, 'data', 'kokurikuler_nilai'), snap => setNilaiKoku(snap.exists() ? (snap.data().list || []) : []));
+    const u3 = onSnapshot(doc(db, 'users', ctx.dbId, 'data', EKSTRA_KEG_DOC), snap => setKegBersama(snap.exists() ? (snap.data().list || []) : []));
+    const us = BI_SEMESTER.map(sm => onSnapshot(doc(db, 'users', ctx.dbId, 'data', ekstraDocKeySem(ctx.activeTahun, sm.key)), snap => {
+      const dt = snap.exists() ? snap.data() : {};
+      setEkstraSem(prev => ({ ...prev, [sm.key]: { kegiatan: dt.kegiatan || [], nilai: dt.nilai || {} } }));
+    }));
+    return () => { u1(); u2(); u3(); us.forEach(u => u()); };
+  }, [ctx.dbId, ctx.activeTahun]);
+
+  // Gabungkan nilai guru kelas (kedua semester) + nilai dari guru mapel (kelas & tahun ini)
   const allGrades = React.useMemo(() => {
     const eksternal = EXTERNAL_DBIDS.flatMap(extDbId =>
-      (mapelGrades[extDbId] || []).filter(g =>
-        g.kelas === ctx.loggedInKelas &&
-        g.tahun === ctx.activeTahun &&
-        g.semester === ctx.activeSemester
-      )
+      (mapelGrades[extDbId] || []).filter(g => g.kelas === ctx.loggedInKelas && g.tahun === ctx.activeTahun)
     );
-    return [...grades, ...eksternal];
-  }, [grades, mapelGrades, ctx.loggedInKelas, ctx.activeTahun, ctx.activeSemester]);
+    return [...gradesSemua, ...eksternal];
+  }, [gradesSemua, mapelGrades, ctx.loggedInKelas, ctx.activeTahun]);
 
-  const getNilaiAkhir = (siswaId, mapelKey) => {
-    const rec = allGrades.find(g => (g.siswaId === siswaId || g.id === siswaId) && g.mapel === mapelKey);
+  const getNilaiAkhir = (siswaId, mapelKey, sem) => {
+    const rec = allGrades.find(g => (g.siswaId === siswaId || g.id === siswaId) && g.mapel === mapelKey && g.semester === sem);
     if (!rec) return null;
-    const ns = nilaiSettingsMap[mapelKey] || { jumlahS: 4, bobotS: 70, bobotSAS: 30 };
-    let sumS = 0, cntS = 0;
-    for (let n = 1; n <= ns.jumlahS; n++) {
-      const v = parseFloat(rec[`s${n}`]);
-      if (!isNaN(v)) { sumS += v; cntS++; }
-    }
-    const avgS = cntS > 0 ? sumS / cntS : 0;
-    const sas = parseFloat(rec.sas ?? rec.akhir);
-    if (avgS === 0 && (isNaN(sas) || sas === 0)) return null;
-    if (isNaN(sas) || sas === 0) return Math.round(avgS);
-    return Math.round(avgS * (ns.bobotS / 100) + sas * (ns.bobotSAS / 100));
+    const ns = nilaiSettingsMap[`${mapelKey}__${sem}`] || NS_DEFAULT;
+    return hitungNilaiAkhirNS(rec, ns);
   };
 
-  const getAbsensiRecap = (siswaId) => {
-    const recs = (attendance || []).filter(a => a.siswaId === siswaId);
+  const getAbsensiRecap = (siswaId, sem) => {
+    const recs = attendanceSemua.filter(a => a.siswaId === siswaId && a.semester === sem);
     return {
       sakit: recs.filter(a => a.status === 'Sakit').length,
       izin:  recs.filter(a => a.status === 'Izin').length,
@@ -6840,24 +8739,15 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
     };
   };
 
-
-  const buildRows = (siswaId) => {
-    return bukuIndukMapelList.map((m, idx) => ({
-      no: idx + 1,
-      label: `${m.label}${m.star ? ' ' + m.star : ''}`,
-      nilai: getNilaiAkhir(siswaId, m.key),
-    }));
-  };
-
   const hasFootnotes = bukuIndukMapelList.some(m => m.star);
+  const nilaiTxt = (n) => (n !== null && n !== undefined ? String(Math.round(n)) : '-');
 
+  // Rata-rata & peringkat memakai semester yang sedang aktif
   const getRataRata = (siswaId) => {
-    const vals = bukuIndukMapelList.map(m => getNilaiAkhir(siswaId, m.key)).filter(v => v !== null);
+    const vals = bukuIndukMapelList.map(m => getNilaiAkhir(siswaId, m.key, ctx.activeSemester)).filter(v => v !== null);
     if (!vals.length) return null;
     return vals.reduce((a, b) => a + b, 0) / vals.length;
   };
-
-  // Peringkat dihitung dari seluruh siswa di kelas (bukan hasil pencarian) berdasarkan rata-rata nilai
   const rankingMap = React.useMemo(() => {
     const withAvg = (students || [])
       .map(s => ({ id: s.id, avg: getRataRata(s.id) }))
@@ -6866,163 +8756,724 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
     const map = {};
     withAvg.forEach((s, i) => { map[s.id] = i + 1; });
     return map;
-  }, [students, allGrades, nilaiSettingsMap]);
+  }, [students, allGrades, nilaiSettingsMap, ctx.activeSemester]);
 
   const filteredStudents = (students || [])
     .filter(s => s.nama.toLowerCase().includes(searchTerm.toLowerCase()))
     .map(s => ({ ...s, _rank: rankingMap[s.id] || null, _avg: getRataRata(s.id) }))
     .sort((a, b) => a.nama.localeCompare(b.nama));
 
-  const handleCetakPDF = async (siswa) => {
+  // ===== Kokurikuler & ekstrakurikuler (otomatis dari Rekap Nilai) — per semester =====
+  const getKokurikulerList = (siswa, sem) => nilaiKoku
+    .filter(n => n.siswaId === siswa.id && (!n.tahun || n.tahun === ctx.activeTahun) && (!n.semester || n.semester === sem))
+    .map(n => {
+      const tema = temaKoku.find(t => t.id === n.temaId);
+      if (!tema) return null;
+      return generateDeskripsiKokurikuler(siswa.nama, tema.nama, tema.dpl || [], n.penilaian || {}) || null;
+    })
+    .filter(Boolean);
+
+  const getEkstraList = (siswa, sem) => {
+    const dt = ekstraSem[sem] || { kegiatan: [], nilai: {} };
+    return resolveEkstraKegiatan(kegBersama, dt.kegiatan)
+      .map(k => ({ k, v: dt.nilai[`${siswa.id}__${k.id}`] }))
+      .filter(x => x.v && x.v.predikat)
+      .map(({ k, v }) => ({ nama: k.nama, predikat: v.predikat, ket: v.keterangan || ekstraKeteranganDefault(siswa.nama, k.nama, v.predikat) }));
+  };
+
+  // ===== Keputusan semester 2 (dropdown manual di halaman detail siswa) =====
+  const kelasNo = parseInt((ctx.loggedInKelas || '').replace(/\D/g, ''), 10) || 0;
+  const isKelasAkhir = kelasNo === 6;
+  const isGenap = ctx.activeSemester === 'Genap';
+  const keputusanKey = (ctx.activeTahun || '').replace(/[^a-zA-Z0-9]/g, '_');
+  const getKeputusan = (s) => (s && s.keputusan && s.keputusan[keputusanKey]) || '';
+  const keputusanOptions = isKelasAkhir
+    ? [{ v: 'lulus', t: 'Lulus' }, { v: 'tidak_lulus', t: 'Tidak Lulus' }]
+    : [{ v: 'naik', t: `Naik ke Kelas ${kelasNo + 1}` }, { v: 'tinggal', t: `Tinggal di Kelas ${kelasNo}` }];
+  const keputusanText = (val) => (keputusanOptions.find(o => o.v === val) || {}).t || '';
+  const handleKeputusan = async (s, val) => {
     try {
+      await setDoc(doc(db, 'users', ctx.dbId, 'students', s.id), { keputusan: { [keputusanKey]: val } }, { merge: true });
+      showToast('Keputusan semester 2 disimpan');
+    } catch (err) { showToast('Gagal menyimpan keputusan', 'error'); }
+  };
+  const siswaAktif = selectedSiswa ? (students.find(s => s.id === selectedSiswa.id) || selectedSiswa) : null;
+
+  // ===== RAPOR (format e-rapor Dapodik) =====
+  // KKTP tiap mapel (mapel eksternal memakai pengaturan guru mapelnya)
+  const kktpSelf = useKktpIntervals(ctx.dbId);
+  const kktpPAI = useKktpIntervals('db_guru_pai');
+  const kktpPJOK = useKktpIntervals('db_guru_pjok');
+  const kktpING = useKktpIntervals('db_guru_bahasa_inggris');
+  const kktpMaxOf = (m) => {
+    const h = m.external === 'db_guru_pai' ? kktpPAI : m.external === 'db_guru_pjok' ? kktpPJOK : m.external === 'db_guru_bahasa_inggris' ? kktpING : kktpSelf;
+    return h.getIv(m.key)[1];
+  };
+  // Daftar TP tiap mapel pada semester yang sedang aktif
+  const [tpMapAktif, setTpMapAktif] = useState({});
+  useEffect(() => {
+    if (!ctx.dbId) return;
+    const unsubs = bukuIndukMapelList.map(m => {
+      const keyBase = m.key.replace(/\s/g, '_');
+      const onData = d => setTpMapAktif(prev => ({ ...prev, [m.key]: d ? (d.list || []) : [] }));
+      return m.external
+        ? subscribeSemDoc(MAPEL_DBID_BY_KEY[m.key], `tpSettings_mapel_${keyBase}_${ctx.loggedInKelas.replace(' ', '_')}`, ctx.activeSemester, onData)
+        : subscribeSemDoc(ctx.dbId, `tpSettings_${keyBase}`, ctx.activeSemester, onData);
+    });
+    return () => unsubs.forEach(u => u());
+  }, [ctx.dbId, ctx.loggedInKelas, ctx.activeSemester, bukuIndukMapelList]);
+
+  // Capaian kompetensi per mapel = deskripsi TP (mode Centang atau Nilai, mengikuti pilihan guru mapel)
+  const getCapaianTP = (siswaId, m) => {
+    const tpList = tpMapAktif[m.key] || [];
+    if (!tpList.length) return '';
+    const fKey = m.external ? `__formatif__mapel__${m.key}` : `__formatif__${m.key}`;
+    const rec = allGrades.find(g => g.siswaId === siswaId && g.mapel === fKey && g.semester === ctx.activeSemester);
+    if (!rec) return '';
+    const modeSet = (nilaiSettingsMap[`${m.key}__${ctx.activeSemester}`] || {}).modeTP;
+    const adaCentang = tpList.some(tp => rec[`tpc_${tp.id}`]);
+    const adaAngka = tpList.some(tp => parseNilaiTP(rec[`tp_${tp.id}`]) !== null);
+    const mode = modeSet || (adaCentang ? 'centang' : adaAngka ? 'nilai' : null);
+    if (!mode) return '';
+    const baris = mode === 'nilai' ? generateDeskripsiTP(tpList, rec, kktpMaxOf(m)) : generateDeskripsiCentang(tpList, rec);
+    return baris.map(b => b.teks).join('\n');
+  };
+
+  // Kokurikuler format rapor
+  const getKokurikulerRapor = (siswa) => {
+    const lvl = { Berkembang: 1, Cakap: 2, Mahir: 3 };
+    const paragraf = [];
+    nilaiKoku
+      .filter(n => n.siswaId === siswa.id && (!n.tahun || n.tahun === ctx.activeTahun) && (!n.semester || n.semester === ctx.activeSemester))
+      .forEach(n => {
+        const tema = temaKoku.find(t => t.id === n.temaId);
+        if (!tema) return;
+        const pen = n.penilaian || {};
+        let sum = 0, cnt = 0; const kal = [];
+        (tema.dpl || []).forEach(({ dimensi, subDimensi }) => {
+          const grup = { Mahir: [], Cakap: [], Berkembang: [] };
+          (subDimensi || []).forEach(sd => { const v = pen[`${dimensi}||${sd}`]; if (grup[v]) { grup[v].push(String(sd).toLowerCase()); sum += lvl[v]; cnt++; } });
+          const seg = ['Mahir', 'Cakap', 'Berkembang'].filter(k => grup[k].length).map(k => `${k.toLowerCase()} dalam subdimensi ${grup[k].join(', ')}`);
+          if (seg.length) kal.push(`Pada dimensi ${String(dimensi).toLowerCase()}, ananda ${seg.join('; ')}.`);
+        });
+        if (!cnt) return;
+        const avg = sum / cnt;
+        const pred = avg < 1.5 ? 'cukup baik' : avg < 2.5 ? 'baik' : 'sangat baik';
+        paragraf.push([`Pada semester ini, ananda menunjukkan capaian yang ${pred} dalam penguatan profil lulusan, yang ditunjukkan melalui kegiatan kokurikuler ${tema.nama}.`, ...kal].join('\n'));
+      });
+    return paragraf.join('\n');
+  };
+
+  // Catatan wali kelas (per siswa, per semester)
+  const catatanKey = `${keputusanKey}_${ctx.activeSemester}`;
+  const getCatatan = (s) => (s && s.catatanWali && s.catatanWali[catatanKey]) || '';
+  const simpanCatatan = async (s, teks) => {
+    try { await setDoc(doc(db, 'users', ctx.dbId, 'students', s.id), { catatanWali: { [catatanKey]: teks } }, { merge: true }); }
+    catch (err) { showToast('Gagal menyimpan catatan', 'error'); }
+  };
+  const [catatanDraft, setCatatanDraft] = useState('');
+  const [showCatatan, setShowCatatan] = useState(false);
+  const [catatanMassal, setCatatanMassal] = useState({});
+  const [tanggalRapor, setTanggalRapor] = useState(getTodayDate());
+  const [printingRapor, setPrintingRapor] = useState(false);
+  useEffect(() => { setCatatanDraft(siswaAktif ? getCatatan(siswaAktif) : ''); }, [selectedSiswa && selectedSiswa.id, catatanKey]);
+
+  // ===== PDF RAPOR (Ganjil / Genap / Genap kelas akhir) =====
+  const handleCetakRapor = async (list) => {
+    if (!list.length) return showToast('Belum ada data siswa', 'error');
+    try {
+      setPrintingRapor(true);
+      showToast('Menyiapkan PDF Rapor...', 'success');
+      const JsPDF = await loadJsPDF();
+      await loadAutoTable();
+      const pdf = new JsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+      const W = 210, ML = 20;
+      const namaSekolah = (settings?.namaSekolah || 'SD NEGERI').toUpperCase();
+      const alamat = settings?.alamat || '-';
+      const kota = settings?.kotaTandatangan || '';
+      const tglRapor = fmtTglIndo(tanggalRapor);
+      const namaGuru = profile?.nama || '-';
+      const nipGuru = profile?.nip || '-';
+      const namaKepsek = profile?.namaKepalaSekolah || settings?.namaKepsek || '-';
+      const nipKepsek = profile?.nipKepalaSekolah || '-';
+      const fase = kelasNo <= 2 ? 'A' : kelasNo <= 4 ? 'B' : 'C';
+      const semNo = ctx.activeSemester === 'Ganjil' ? '1' : '2';
+      const roman = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+      const labelRapor = (m) => (m.key === 'PJOK' ? 'Pendidikan Jasmani, Olahraga, dan Kesehatan' : m.label);
+
+      const drawHead = (s) => {
+        pdf.setTextColor(0, 0, 0); pdf.setFontSize(9); pdf.setFont('helvetica', 'normal');
+        const L = [['Nama Murid', s.nama.toUpperCase()], ['NIS/NISN', `${s.nis || '-'} / ${s.nisn || '-'}`], ['Sekolah', namaSekolah], ['Alamat', alamat]];
+        const R = [['Kelas', ctx.loggedInKelas], ['Fase', fase], ['Semester', semNo], ['Tahun Ajaran', ctx.activeTahun]];
+        let yy = 22;
+        for (let i = 0; i < 4; i++) {
+          pdf.text(L[i][0], ML, yy); pdf.text(':', 52, yy); pdf.text(pdf.splitTextToSize(String(L[i][1]), 68)[0] || '', 55, yy);
+          pdf.text(R[i][0], 130, yy); pdf.text(':', 157, yy); pdf.text(String(R[i][1]), 160, yy);
+          yy += 5.4;
+        }
+        pdf.setLineWidth(0.3); pdf.setDrawColor(0, 0, 0); pdf.line(ML, 43, W - ML, 43);
+      };
+      const common = {
+        theme: 'grid', margin: { left: ML, right: ML, top: 48 },
+        styles: { fontSize: 8.5, cellPadding: 2, lineColor: [0, 0, 0], lineWidth: 0.2, textColor: [0, 0, 0], valign: 'middle', overflow: 'linebreak' },
+        headStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0], fontStyle: 'bold', halign: 'center', lineColor: [0, 0, 0], lineWidth: 0.2 },
+      };
+      const namaTTD = (cx, nama, nip, yy) => {
+        pdf.setFont('helvetica', 'bold'); pdf.setFontSize(9);
+        pdf.text(nama, cx, yy, { align: 'center' });
+        const w = pdf.getTextWidth(nama);
+        pdf.setLineWidth(0.25); pdf.line(cx - w / 2, yy + 0.8, cx + w / 2, yy + 0.8);
+        pdf.setFont('helvetica', 'normal'); pdf.text(`NIP.  ${nip}`, cx, yy + 4.5, { align: 'center' });
+      };
+      const garisTitik = (x1, x2, yy) => {
+        pdf.setLineDashPattern([0.3, 0.9], 0); pdf.setLineWidth(0.25); pdf.line(x1, yy, x2, yy); pdf.setLineDashPattern([], 0);
+      };
+
+      let first = true;
+      for (const s of list) {
+        if (!first) pdf.addPage();
+        first = false;
+        const startPage = pdf.getNumberOfPages();
+
+        // ---------- HALAMAN 1: Laporan Hasil Belajar ----------
+        drawHead(s);
+        pdf.setFont('helvetica', 'bold'); pdf.setFontSize(11); pdf.setTextColor(0, 0, 0);
+        pdf.text('LAPORAN HASIL BELAJAR', W / 2, 50, { align: 'center' });
+        const body = [];
+        let no = 0;
+        bukuIndukMapelList.forEach(m => {
+          const nilai = getNilaiAkhir(s.id, m.key, ctx.activeSemester);
+          if (m.key === 'Koding dan Kecerdasan Artifisial' && nilai === null) return;
+          no++;
+          body.push([no, labelRapor(m), nilai !== null ? String(nilai) : '-', getCapaianTP(s.id, m)]);
+        });
+        pdf.autoTable({
+          ...common, startY: 55,
+          styles: { ...common.styles, fontSize: 8, cellPadding: 1.6 },
+          head: [['No', 'Mata Pelajaran', 'Nilai Akhir', 'Capaian Kompetensi']], body,
+          headStyles: { ...common.headStyles, fillColor: [239, 239, 239] },
+          columnStyles: { 0: { cellWidth: 10, halign: 'center' }, 1: { cellWidth: 40 }, 2: { cellWidth: 20, halign: 'center' }, 3: { cellWidth: 'auto', halign: 'left' } },
+          didDrawPage: () => { if (pdf.internal.getCurrentPageInfo().pageNumber > startPage) drawHead(s); },
+        });
+
+        // ---------- HALAMAN 2: Kokurikuler, Ekstrakurikuler, Ketidakhadiran, Catatan, Tanda tangan ----------
+        pdf.addPage();
+        drawHead(s);
+        let y = 48;
+        pdf.autoTable({ ...common, startY: y, head: [['Kokurikuler']], body: [[getKokurikulerRapor(s)]], bodyStyles: { valign: 'top', fontSize: 8 } });
+        y = pdf.lastAutoTable.finalY + 5;
+
+        const ek = getEkstraList(s, ctx.activeSemester);
+        pdf.autoTable({
+          ...common, startY: y, head: [['No', 'Ekstrakurikuler', 'Keterangan']],
+          body: ek.length ? ek.map((e, i) => [i + 1, e.nama, e.ket]) : [[1, '', ''], [2, '', '']],
+          columnStyles: { 0: { cellWidth: 10, halign: 'center' }, 1: { cellWidth: 50 }, 2: { cellWidth: 'auto' } },
+        });
+        y = pdf.lastAutoTable.finalY + 5;
+
+        const ab = getAbsensiRecap(s.id, ctx.activeSemester);
+        pdf.autoTable({
+          ...common, startY: y, margin: { ...common.margin, right: W - ML - 52 },
+          head: [[{ content: 'Ketidakhadiran', colSpan: 3 }]],
+          body: [['Sakit', `:  ${ab.sakit}`, 'hari'], ['Izin', `:  ${ab.izin}`, 'hari'], ['Tanpa Keterangan', `:  ${ab.alpha}`, 'hari']],
+          styles: { ...common.styles, fontSize: 8, cellPadding: 1.8 },
+          columnStyles: { 0: { cellWidth: 30 }, 1: { cellWidth: 11 }, 2: { cellWidth: 11 } },
+        });
+        const yKiri = pdf.lastAutoTable.finalY;
+        pdf.autoTable({
+          ...common, startY: y, margin: { ...common.margin, left: ML + 57 },
+          head: [['Catatan Wali Kelas']], body: [[getCatatan(s)]], bodyStyles: { valign: 'top', fontSize: 8 },
+        });
+        y = Math.max(yKiri, pdf.lastAutoTable.finalY) + 5;
+
+        if (isGenap) {
+          const kep = getKeputusan(s);
+          const teks = isKelasAkhir
+            ? `Keterangan Kelulusan :  ${kep === 'lulus' ? 'Lulus' : kep === 'tidak_lulus' ? 'Tidak Lulus' : '......'}`
+            : `Keterangan Kenaikan Kelas :  ${kep === 'naik' ? `Naik ke kelas ${roman[kelasNo + 1] || ''}` : kep === 'tinggal' ? `Tinggal di kelas ${roman[kelasNo] || ''}` : '......'}`;
+          pdf.autoTable({ ...common, startY: y, body: [[{ content: teks, styles: { halign: 'center', fontStyle: 'bold' } }]] });
+          y = pdf.lastAutoTable.finalY + 5;
+        }
+        pdf.autoTable({ ...common, startY: y, head: [['Tanggapan Orang Tua/Wali Murid']], body: [[{ content: '', styles: { minCellHeight: 28 } }]] });
+        y = pdf.lastAutoTable.finalY + 8;
+
+        if (y > (isGenap ? 200 : 238)) { pdf.addPage(); drawHead(s); y = 52; }
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9); pdf.setTextColor(0, 0, 0);
+        pdf.text(`${kota ? kota + ', ' : ''}${tglRapor}`, W - ML + 0, y, { align: 'right' });
+        y += 4.5;
+        if (!isGenap) {
+          // Ganjil: Orang Tua | Kepala Sekolah | Wali Kelas dalam satu baris
+          pdf.text('Orang Tua Murid', 21, y);
+          pdf.text('Kepala Sekolah', 105, y, { align: 'center' });
+          pdf.text('Wali Kelas', 162, y, { align: 'center' });
+          y += 22;
+          garisTitik(ML, 53, y);
+          namaTTD(105, namaKepsek, nipKepsek, y);
+          namaTTD(162, namaGuru, nipGuru, y);
+        } else {
+          // Genap: Orang Tua | Wali Kelas, lalu Kepala Sekolah di tengah bawah
+          pdf.text('Orang Tua Murid', 21, y);
+          pdf.text('Wali Kelas', 162, y, { align: 'center' });
+          y += 22;
+          garisTitik(ML, 53, y);
+          namaTTD(162, namaGuru, nipGuru, y);
+          y += 16;
+          pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9);
+          pdf.text('Kepala Sekolah', 105, y, { align: 'center' });
+          y += 22;
+          namaTTD(105, namaKepsek, nipKepsek, y);
+        }
+
+        // ---------- Footer tiap halaman ----------
+        const endPage = pdf.getNumberOfPages();
+        for (let p = startPage; p <= endPage; p++) {
+          pdf.setPage(p);
+          pdf.setDrawColor(0, 0, 0); pdf.setLineWidth(0.2); pdf.line(ML, 284, W - ML, 284);
+          pdf.setFont('courier', 'bolditalic'); pdf.setFontSize(7.5); pdf.setTextColor(0, 0, 0);
+          pdf.text(`${ctx.loggedInKelas}  | ${s.nama.toUpperCase()} | ${s.nis || '-'}`, ML, 289);
+          pdf.text(`Halaman  : ${p - startPage + 1}`, W - ML, 289, { align: 'right' });
+        }
+      }
+      const tahunFile = ctx.activeTahun.replace('/', '_');
+      if (list.length === 1) {
+        pdf.save(`Rapor_${list[0].nama.replace(/ /g, '_')}_${ctx.activeSemester}_${tahunFile}.pdf`);
+        showToast(`✅ Rapor ${list[0].nama} berhasil diunduh!`, 'success');
+      } else {
+        pdf.save(`Rapor_${ctx.loggedInKelas.replace(' ', '_')}_${ctx.activeSemester}_${tahunFile}.pdf`);
+        showToast(`✅ Rapor ${list.length} siswa berhasil diunduh!`, 'success');
+      }
+    } catch (error) {
+      console.error(error);
+      showToast('Gagal membuat PDF Rapor', 'error');
+    }
+    setPrintingRapor(false);
+  };
+
+  // ===== PDF =====
+  const handleCetak = async (list) => {
+    if (!isGenap) return showToast('Cetak PDF Buku Induk hanya tersedia di semester Genap', 'error');
+    if (!cetakIdentitas && !cetakRekap) return showToast('Pilih minimal satu bagian untuk dicetak', 'error');
+    if (!list.length) return showToast('Belum ada data siswa', 'error');
+    try {
+      setPrinting(true);
       showToast('Menyiapkan PDF Buku Induk...', 'success');
       const JsPDF = await loadJsPDF();
       await loadAutoTable();
       const pdf = new JsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-      const W = 210; const M = 15;
+      const W = 210, M = 15, BOTTOM = 284;
       const namaSekolah = settings?.namaSekolah || 'SD NEGERI';
-      let y = M;
-
-      // KOP
-      const logoSize = 26;
-      if (settings?.logoUrl) {
-        try { pdf.addImage(settings.logoUrl, 'PNG', M, y, logoSize, logoSize); } catch (e) {}
-      }
-      const kopCenterX = W/2 + (settings?.logoUrl ? 4 : 0);
-      pdf.setFontSize(11); pdf.setFont('helvetica','normal'); pdf.setTextColor(15,30,80);
-      pdf.text('PEMERINTAH KABUPATEN PAMEKASAN', kopCenterX, y+4, {align:'center'});
-      pdf.text('DINAS PENDIDIKAN DAN KEBUDAYAAN', kopCenterX, y+8.5, {align:'center'});
-      pdf.setFontSize(15); pdf.setFont('helvetica','bold');
-      pdf.text(namaSekolah.toUpperCase(), kopCenterX, y+14.5, {align:'center'});
-      pdf.setFontSize(10); pdf.setFont('helvetica','normal'); pdf.setTextColor(60,60,60);
-      pdf.text('Jl. Raya Pasean Kec. Pasean-Pamekasan (69356)', kopCenterX, y+19, {align:'center'});
-      pdf.text('email: sdnegeribindang2@gmail.com', kopCenterX, y+23, {align:'center'});
-      y += 27;
-      pdf.setLineWidth(1); pdf.setDrawColor(15,30,80);
-      pdf.line(M, y, W-M, y);
-      pdf.setLineWidth(0.3);
-      pdf.line(M, y+1.5, W-M, y+1.5);
-      y += 6;
-
-      // JUDUL
-      pdf.setFontSize(11); pdf.setFont('helvetica','bold'); pdf.setTextColor(15,30,80);
-      pdf.text('BUKU INDUK — REKAPITULASI NILAI AKHIR', W/2, y, {align:'center'});
-      y += 8;
-
-      // IDENTITAS
-      pdf.setFillColor(240,245,255);
-      pdf.setDrawColor(190,205,240); pdf.setLineWidth(0.3);
-      pdf.rect(M, y, W-M*2, 30, 'FD');
-      pdf.setFontSize(8.5); pdf.setTextColor(30,30,30);
-      const iL = M+3; const iV = 65; const iL2 = 115; const iV2 = 158;
-      const rataRataSiswa = getRataRata(siswa.id);
-      const peringkatSiswa = rankingMap[siswa.id];
-      const idRows = [
-        ['Nama Peserta Didik', siswa.nama,                'Kelas',    ctx.loggedInKelas],
-        ['NIS / NISN',         `${siswa.nis||'-'} / ${siswa.nisn||'-'}`, 'Semester', ctx.activeSemester],
-        ['Tahun Pelajaran',    ctx.activeTahun,            'Jenis Kelamin', siswa.jk==='L'?'Laki-laki':'Perempuan'],
-        ['Rata-rata Nilai',    rataRataSiswa !== null ? rataRataSiswa.toFixed(1) : '-', 'Peringkat di Kelas', peringkatSiswa ? `Ke-${peringkatSiswa} dari ${Object.keys(rankingMap).length}` : '-'],
-      ];
-      idRows.forEach((r,i) => {
-        const ry = y + 5 + i*6.5;
-        pdf.setFont('helvetica','bold');   pdf.text(r[0], iL, ry);
-        pdf.setFont('helvetica','normal'); pdf.text(`: ${r[1]}`, iV, ry);
-        if (r[2]) {
-          pdf.setFont('helvetica','bold');   pdf.text(r[2], iL2, ry);
-          pdf.setFont('helvetica','normal'); pdf.text(`: ${r[3]}`, iV2, ry);
-        }
-      });
-      y += 34.5;
-
-      // TABEL NILAI
-      const rows = buildRows(siswa.id);
-      const tableRows = rows.map(r => [
-        r.no,
-        r.label,
-        r.nilai !== null ? Math.round(r.nilai).toString() : '-',
-      ]);
-
-      pdf.autoTable({
-        startY: y,
-        head: [['No','Mata Pelajaran','Nilai']],
-        body: tableRows,
-        theme: 'grid',
-        headStyles: { fillColor: [88,28,135], textColor: 255, fontSize: 9, fontStyle: 'bold', halign: 'center', cellPadding: 3 },
-        bodyStyles: { fontSize: 9, textColor: [30,30,30], cellPadding: 3 },
-        columnStyles: { 0: { halign:'center', cellWidth: 14 }, 1: { cellWidth: 'auto' }, 2: { halign:'center', cellWidth: 30 } },
-        margin: { left: M, right: M },
-      });
-
-      y = pdf.lastAutoTable.finalY + 4;
-
-      if (hasFootnotes) {
-        pdf.setFontSize(7.5); pdf.setFont('helvetica','italic'); pdf.setTextColor(90,90,90);
-        bukuIndukMapelList.filter(m => m.star).forEach(m => {
-          let ket = '';
-          if (m.key === 'PAI') ket = `${m.star} Diisi sesuai dengan agama yang dianut oleh peserta didik`;
-          if (m.key === 'Seni Budaya') ket = `${m.star} Memilih salah satu dari Seni Musik, Seni Rupa, Seni Tari, atau Seni Teater`;
-          pdf.text(ket, M, y); y += 4;
-        });
-      }
-
-      // REKAP KEHADIRAN
-      const absRec = getAbsensiRecap(siswa.id);
-      y += 2;
-      pdf.setFontSize(9); pdf.setFont('helvetica','bold'); pdf.setTextColor(15,30,80);
-      pdf.text('Rekap Kehadiran', M, y);
-      y += 3;
-      pdf.autoTable({
-        startY: y,
-        head: [['Sakit','Izin','Alpha']],
-        body: [[absRec.sakit, absRec.izin, absRec.alpha]],
-        theme: 'grid',
-        headStyles: { fillColor: [88,28,135], textColor: 255, fontSize: 9, fontStyle: 'bold', halign: 'center', cellPadding: 2.5 },
-        bodyStyles: { fontSize: 9, textColor: [30,30,30], halign: 'center', cellPadding: 2.5, fontStyle: 'bold' },
-        margin: { left: M, right: M },
-        tableWidth: 90,
-      });
-      y = pdf.lastAutoTable.finalY;
-
-      // TANDA TANGAN
-      y += 6;
       const kota = settings?.kotaTandatangan || '';
-      const today = new Date(tanggalBuku).toLocaleDateString('id-ID',{day:'numeric',month:'long',year:'numeric'});
+      const tglCetak = fmtTglIndo(tanggalBuku);
       const namaGuru = profile?.nama || '-';
       const nipGuru = profile?.nip || '-';
-      const namaKepsek = profile?.namaKepalaSekolah || '-';
+      const namaKepsek = profile?.namaKepalaSekolah || settings?.namaKepsek || '-';
       const nipKepsek = profile?.nipKepalaSekolah || '-';
+      const dots = (x1, x2, y) => {
+        pdf.setLineDashPattern([0.3, 0.9], 0); pdf.setLineWidth(0.2); pdf.setDrawColor(90, 90, 90);
+        pdf.line(x1, y, x2, y); pdf.setLineDashPattern([], 0);
+      };
 
-      pdf.setFontSize(9); pdf.setFont('helvetica','normal'); pdf.setTextColor(30,30,30);
-      const leftX = M + 25; const rightX = W - M - 45;
-      pdf.text('Mengetahui,', leftX, y, {align:'center'});
-      pdf.text('Kepala Sekolah', leftX, y+5, {align:'center'});
-      pdf.text(`${kota}, ${today}`, rightX+20, y, {align:'center'});
-      pdf.text(`Guru ${ctx.loggedInKelas}`, rightX+20, y+5, {align:'center'});
+      const drawFoto = (dataUrl, x, y, label) => {
+        pdf.setDrawColor(80, 80, 80); pdf.setLineWidth(0.3); pdf.setLineDashPattern([], 0);
+        pdf.rect(x, y, 30, 40);
+        let ok = false;
+        if (dataUrl) { try { pdf.addImage(dataUrl, 'JPEG', x, y, 30, 40); ok = true; } catch (e) {} }
+        if (!ok) {
+          pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8); pdf.setTextColor(110, 110, 110);
+          pdf.text('Pas Foto', x + 15, y + 18, { align: 'center' });
+          pdf.text('3 x 4 cm', x + 15, y + 22, { align: 'center' });
+        }
+        pdf.setFontSize(7.5); pdf.setTextColor(60, 60, 60);
+        pdf.text(label, x + 15, y + 44, { align: 'center' });
+        pdf.setTextColor(0, 0, 0);
+      };
 
-      pdf.setFont('helvetica','bold');
-      pdf.text(namaKepsek, leftX, y+25, {align:'center'});
-      pdf.text(namaGuru, rightX+20, y+25, {align:'center'});
-      pdf.setFont('helvetica','normal'); pdf.setFontSize(8);
-      pdf.text(`NIP. ${nipKepsek}`, leftX, y+30, {align:'center'});
-      pdf.text(`NIP. ${nipGuru}`, rightX+20, y+30, {align:'center'});
+      // ---------- HALAMAN IDENTITAS (A–D) ----------
+      const drawIdentitas = (s) => {
+        const f = siswaToForm(s);
+        let y = M + 4;
+        pdf.setFontSize(12); pdf.setFont('helvetica', 'bold'); pdf.setTextColor(0, 0, 0);
+        pdf.text('BUKU INDUK PESERTA DIDIK SEKOLAH DASAR', W / 2, y, { align: 'center' }); y += 5.5;
+        pdf.text('KURIKULUM MERDEKA', W / 2, y, { align: 'center' }); y += 7;
+        pdf.setTextColor(0, 0, 0);
 
-      pdf.save(`Buku_Induk_${siswa.nama.replace(/ /g,'_')}_${ctx.activeSemester}_${ctx.activeTahun.replace('/','_')}.pdf`);
-      showToast(`✅ Buku Induk ${siswa.nama} berhasil diunduh!`, 'success');
+        // Blok satuan pendidikan
+        const lblW = 38; const c2x = 122;
+        pdf.setFontSize(8.5);
+        const pair = (l1, v1, l2, v2, wide) => {
+          const maxW = (wide ? W - M : c2x - 4) - (M + lblW + 3);
+          const lines1 = pdf.splitTextToSize(String(v1 || ''), maxW);
+          pdf.setFont('helvetica', 'bold'); pdf.text(l1, M, y); pdf.text(':', M + lblW, y);
+          pdf.setFont('helvetica', 'normal');
+          if (v1) pdf.text(lines1, M + lblW + 3, y); else dots(M + lblW + 3, M + lblW + 3 + Math.min(maxW, 60), y + 0.6);
+          if (l2) {
+            pdf.setFont('helvetica', 'bold'); pdf.text(l2, c2x, y); pdf.text(':', c2x + 22, y);
+            pdf.setFont('helvetica', 'normal'); pdf.text(String(v2 || ''), c2x + 25, y);
+          }
+          y += 4.4 * Math.max(1, v1 ? lines1.length : 1);
+        };
+        pair('Nama Satuan Pendidikan', namaSekolah, 'Nomor Induk', f.nis);
+        pair('NPSN', settings?.npsn || '', 'NISN', f.nisn);
+        pair('Alamat Sekolah', settings?.alamat || '', '', '', true);
+        y += 1.5;
+
+        let narrowUntil = 0;
+        const ensure = () => { if (y > BOTTOM - 4) { pdf.addPage(); y = M + 4; narrowUntil = 0; } };
+        const LBL = M, COL = M + 74, VAL = M + 76.5;
+        const sec = (title) => {
+          ensure();
+          pdf.setFillColor(239, 239, 239); pdf.rect(M, y - 3.6, W - 2 * M, 5, 'F');
+          pdf.setFont('helvetica', 'bold'); pdf.setFontSize(9); pdf.setTextColor(0, 0, 0);
+          pdf.text(title, M + 1.5, y); pdf.setTextColor(0, 0, 0); y += 5.8;
+        };
+        const head = (label) => { ensure(); pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8.5); pdf.text(label, LBL, y); y += 4.8; };
+        const row = (label, val, sub) => {
+          ensure();
+          pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8.5);
+          pdf.text(label, LBL + (sub ? 5 : 0), y); pdf.text(':', COL, y);
+          const rightEdge = y < narrowUntil ? (W - M - 30 - 3) : (W - M);
+          if (val) {
+            const lines = pdf.splitTextToSize(String(val), rightEdge - VAL);
+            pdf.text(lines, VAL, y); y += 4.8 * lines.length;
+          } else { dots(VAL, rightEdge, y + 0.6); y += 4.8; }
+        };
+
+        // A
+        sec('A. KETERANGAN PESERTA DIDIK');
+        drawFoto(f.fotoAwal, W - M - 30, y - 2, '(Awal Masuk)'); narrowUntil = y - 2 + 47;
+        row('1. Nama Lengkap Peserta Didik', f.nama);
+        row('2. Nama Panggilan', f.panggilan);
+        row('3. NIK (Nomor Induk Kependudukan)', f.nik);
+        row('4. Jenis Kelamin', f.jk === 'P' ? 'Perempuan' : 'Laki-laki');
+        head('5. Kelahiran');
+        row('a. Tempat', f.tempatLahir, true);
+        row('b. Tanggal', fmtTglIndo(f.tglLahir), true);
+        row('6. Agama', f.agama);
+        row('7. Kewarganegaraan', f.kewarganegaraan);
+        row('8. Anak ke- / Jumlah Saudara', `Anak ke- ${f.anakKe || '........'} dari ${f.jmlSaudara || '........'} bersaudara`);
+        if (y < narrowUntil + 2) y = narrowUntil + 2;
+        y += 1;
+        // B
+        sec('B. KETERANGAN TEMPAT TINGGAL');
+        head('9. Alamat');
+        row('a. Jalan', f.jalan, true);
+        row('b. RT / RW', `RT ${f.rt || '..........'} / RW ${f.rw || '..........'}`, true);
+        row('c. Dusun', f.dusun, true);
+        row('d. Desa / Kelurahan', f.desa, true);
+        row('e. Kecamatan', f.kecamatan, true);
+        row('f. Kode Pos', f.kodePos, true);
+        row('10. Tinggal Bersama', f.tinggalBersama === 'Lainnya' ? (f.tinggalLainnya || 'Lainnya') : f.tinggalBersama);
+        y += 1;
+        // C
+        sec('C. KETERANGAN ORANG TUA / WALI PESERTA DIDIK');
+        row('11. Nama Lengkap Ayah Kandung', f.namaAyah);
+        row('12. Pendidikan Ayah', f.pendidikanAyah);
+        row('13. Pekerjaan Ayah', f.pekerjaanAyah);
+        row('14. Nama Lengkap Ibu Kandung', f.namaIbu);
+        row('15. Pendidikan Ibu', f.pendidikanIbu);
+        row('16. Pekerjaan Ibu', f.pekerjaanIbu);
+        row('17. Nama Wali (jika tidak tinggal dg Ortu)', f.namaWali);
+        row('18. Pekerjaan Wali', f.pekerjaanWali);
+        row('19. Alamat Wali', f.alamatWali);
+        y += 1;
+        // D
+        if (y + 62 > BOTTOM) { pdf.addPage(); y = M + 4; narrowUntil = 0; }
+        sec('D. PERKEMBANGAN PENDIDIKAN & MUTASI / KELULUSAN');
+        drawFoto(f.fotoLulus, W - M - 30, y - 2, '(Tamat / Lulus)'); narrowUntil = y - 2 + 47;
+        row('20. Diterima di Sekolah Ini Tanggal', `${fmtTglIndo(f.tglDiterima) || '....................'}   di Kelas: ${f.diKelas || '........'}`);
+        row('21. Asal Pendidikan (TK / PAUD / SD)', f.asalPendidikan);
+        row('22. Nomor Surat Pindah (jika ada)', f.noSuratPindah);
+        row('23. Tanggal Surat Pindah (jika ada)', fmtTglIndo(f.tglSuratPindah));
+        head('24. Meninggalkan Sekolah (Pindah/Keluar)');
+        row('a. Tanggal', fmtTglIndo(f.tglKeluar), true);
+        row('b. Alasan', f.alasanKeluar, true);
+        row('25. Tamat Belajar / Lulus Tanggal', fmtTglIndo(f.tglTamat));
+        row('26. Tanggal Ijazah', fmtTglIndo(f.tglIjazah));
+        row('27. Nomor Seri Ijazah', f.noIjazah);
+        if (y < narrowUntil + 2) y = narrowUntil + 2;
+
+        // Tanda tangan Kepala Sekolah
+        if (y + 38 > BOTTOM + 6) { pdf.addPage(); y = M + 10; }
+        y += 6;
+        const sx = W - M - 45;
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9);
+        pdf.text(`${kota ? kota + ', ' : ''}${tglCetak || '.................... 20....'}`, sx, y, { align: 'center' });
+        pdf.text('Kepala Sekolah,', sx, y + 5, { align: 'center' });
+        pdf.setFont('helvetica', 'bold');
+        pdf.text(namaKepsek, sx, y + 26, { align: 'center' });
+        const nw = pdf.getTextWidth(namaKepsek);
+        pdf.setLineWidth(0.2); pdf.setDrawColor(0, 0, 0); pdf.line(sx - nw / 2, y + 27, sx + nw / 2, y + 27);
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8.5);
+        pdf.text(`NIP. ${nipKepsek}`, sx, y + 31.5, { align: 'center' });
+      };
+
+      // ---------- HALAMAN REKAP CAPAIAN BELAJAR (Semester 1 & 2 berdampingan) ----------
+      const drawRekap = (s) => {
+        const fase = kelasNo <= 2 ? 'A' : kelasNo <= 4 ? 'B' : 'C';
+        let y = M + 2;
+        pdf.setFont('helvetica', 'bold'); pdf.setFontSize(12); pdf.setTextColor(0, 0, 0);
+        pdf.text('REKAPITULASI HASIL CAPAIAN BELAJAR PESERTA DIDIK', W / 2, y, { align: 'center' }); y += 5;
+        pdf.setFontSize(9); pdf.setFont('helvetica', 'normal'); pdf.setTextColor(60, 60, 60);
+        pdf.text('LAMPIRAN BUKU INDUK SEKOLAH DASAR — KURIKULUM MERDEKA', W / 2, y, { align: 'center' }); y += 3;
+        pdf.setLineWidth(0.6); pdf.setDrawColor(0, 0, 0); pdf.line(M, y, W - M, y); y += 6;
+        pdf.setTextColor(0, 0, 0); pdf.setFontSize(9);
+        const info = (l, v, x, yy) => {
+          pdf.setFont('helvetica', 'bold'); pdf.text(l, x, yy); pdf.text(':', x + 33, yy);
+          pdf.setFont('helvetica', 'normal'); pdf.text(String(v), x + 36, yy);
+        };
+        info('Nama Peserta Didik', s.nama, M, y); info('Fase / Kelas', `Fase ${fase} / ${ctx.loggedInKelas}`, 115, y); y += 5;
+        info('Nomor Induk / NISN', `${s.nis || '-'} / ${s.nisn || '-'}`, M, y); info('Tahun Pelajaran', ctx.activeTahun, 115, y); y += 7;
+
+        const secTitle = (t) => {
+          if (y > 258) { pdf.addPage(); y = M + 4; }
+          pdf.setFont('helvetica', 'bold'); pdf.setFontSize(9.5); pdf.setTextColor(0, 0, 0);
+          pdf.text(t, M, y); pdf.setTextColor(0, 0, 0); y += 2;
+        };
+        const subTitle = (t) => {
+          if (y > 262) { pdf.addPage(); y = M + 4; }
+          y += 3;
+          pdf.setFont('helvetica', 'bolditalic'); pdf.setFontSize(8.5); pdf.setTextColor(60, 60, 60);
+          pdf.text(t, M, y); pdf.setTextColor(0, 0, 0); y += 1;
+        };
+        const tbl = (head, body, colStyles, gap = 6) => {
+          pdf.autoTable({
+            startY: y, head: [head], body, theme: 'grid', margin: { left: M, right: M },
+            styles: { fontSize: 8.3, cellPadding: 1.8, lineColor: [120, 120, 120], lineWidth: 0.2, textColor: [30, 30, 30], valign: 'top', overflow: 'linebreak' },
+            headStyles: { fillColor: [239, 239, 239], textColor: [0, 0, 0], fontStyle: 'bold', halign: 'center', valign: 'middle' },
+            columnStyles: colStyles,
+          });
+          y = pdf.lastAutoTable.finalY + gap;
+        };
+
+        // A. Nilai akhir — Semester 1 & 2 berdampingan
+        secTitle('A. NILAI AKHIR MATA PELAJARAN');
+        const bodyA = bukuIndukMapelList.map((m, i) => [
+          i + 1, `${m.label}${m.star ? ' ' + m.star : ''}`,
+          nilaiTxt(getNilaiAkhir(s.id, m.key, 'Ganjil')), nilaiTxt(getNilaiAkhir(s.id, m.key, 'Genap')),
+        ]);
+        tbl(['No', 'Mata Pelajaran', 'Semester 1 (Ganjil)', 'Semester 2 (Genap)'], bodyA,
+          { 0: { cellWidth: 9, halign: 'center' }, 1: { cellWidth: 'auto' }, 2: { cellWidth: 38, halign: 'center' }, 3: { cellWidth: 38, halign: 'center' } });
+        y -= 3;
+        if (hasFootnotes) {
+          pdf.setFont('helvetica', 'italic'); pdf.setFontSize(7.5); pdf.setTextColor(80, 80, 80);
+          bukuIndukMapelList.filter(m => m.star).forEach(m => {
+            const t = `${m.star} ${m.key === 'PAI' ? 'Diisi sesuai dengan agama yang dianut oleh peserta didik' : 'Memilih salah satu dari Seni Musik, Seni Rupa, Seni Tari, atau Seni Teater'}`;
+            pdf.text(t, M, y); y += 3.6;
+          });
+          pdf.setTextColor(0, 0, 0);
+        }
+        y += 4;
+
+        // B. Kokurikuler — per semester
+        secTitle('B. KOKURIKULER');
+        BI_SEMESTER.forEach(sm => {
+          subTitle(sm.label);
+          const koku = getKokurikulerList(s, sm.key);
+          tbl(['No', 'Deskripsi Capaian'], koku.length ? koku.map((d, i) => [i + 1, d]) : [[1, '']],
+            { 0: { cellWidth: 9, halign: 'center' }, 1: { cellWidth: 'auto' } }, 3);
+        });
+        y += 3;
+
+        // C. Ekstrakurikuler — predikat Semester 1 & 2 berdampingan (tanpa deskripsi)
+        secTitle('C. EKSTRAKURIKULER');
+        const ekG = getEkstraList(s, 'Ganjil'), ekN = getEkstraList(s, 'Genap');
+        const namaEks = [];
+        [...ekG, ...ekN].forEach(e => { if (!namaEks.includes(e.nama)) namaEks.push(e.nama); });
+        const bodyEks = namaEks.map((nm, i) => [i + 1, nm, (ekG.find(e => e.nama === nm) || {}).predikat || '-', (ekN.find(e => e.nama === nm) || {}).predikat || '-']);
+        tbl(['No', 'Kegiatan Ekstrakurikuler', 'Semester 1 (Ganjil)', 'Semester 2 (Genap)'], bodyEks.length ? bodyEks : [[1, '', '', '']],
+          { 0: { cellWidth: 9, halign: 'center' }, 1: { cellWidth: 'auto' }, 2: { cellWidth: 38, halign: 'center' }, 3: { cellWidth: 38, halign: 'center' } }, 6);
+        y += 3;
+
+        // D. Ketidakhadiran (berdampingan) & keputusan
+        if (y > 215) { pdf.addPage(); y = M + 4; }
+        secTitle('D. KETIDAKHADIRAN & KEPUTUSAN');
+        y += 2;
+        const abG = getAbsensiRecap(s.id, 'Ganjil'), abN = getAbsensiRecap(s.id, 'Genap');
+        tbl(['Ketidakhadiran', 'Semester 1 (Ganjil)', 'Semester 2 (Genap)'], [
+          ['Sakit (hari)', abG.sakit, abN.sakit],
+          ['Izin (hari)', abG.izin, abN.izin],
+          ['Tanpa Keterangan (hari)', abG.alpha, abN.alpha],
+        ], { 0: { cellWidth: 'auto' }, 1: { cellWidth: 42, halign: 'center' }, 2: { cellWidth: 42, halign: 'center' } }, 4);
+        if (y > 250) { pdf.addPage(); y = M + 4; }
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9);
+        pdf.setFont('helvetica', 'bold'); pdf.text('Keputusan:', M, y); y += 5;
+        pdf.setFont('helvetica', 'normal');
+        const kep = isGenap ? getKeputusan(s) : '';
+        pdf.text('Berdasarkan pencapaian seluruh kompetensi semester 1 dan 2, peserta didik ditetapkan:', M, y); y += 5;
+        if (kep) {
+          pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10);
+          pdf.text(keputusanText(kep).toUpperCase(), M + 6, y);
+        } else {
+          pdf.text(isKelasAkhir ? 'Lulus / Tidak Lulus *' : 'Naik ke Kelas ......... / Tinggal di Kelas .........', M + 6, y);
+        }
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9); y += 8;
+
+        // Tanda tangan
+        if (y + 42 > BOTTOM + 8) { pdf.addPage(); y = M + 8; }
+        const lx = M + 30, rx = W - M - 38;
+        pdf.text(`${kota ? kota + ', ' : ''}${tglCetak || '.................... 20....'}`, rx, y, { align: 'center' });
+        y += 5;
+        pdf.text('Mengetahui,', lx, y, { align: 'center' });
+        pdf.text(`Wali Kelas ${ctx.loggedInKelas.replace('Kelas ', '')},`, rx, y, { align: 'center' }); y += 5;
+        pdf.text('Kepala Sekolah,', lx, y, { align: 'center' });
+        const ny = y + 21;
+        pdf.setFont('helvetica', 'bold');
+        pdf.text(namaKepsek, lx, ny, { align: 'center' });
+        pdf.text(namaGuru, rx, ny, { align: 'center' });
+        pdf.setLineWidth(0.2); pdf.setDrawColor(0, 0, 0);
+        const w1 = pdf.getTextWidth(namaKepsek), w2 = pdf.getTextWidth(namaGuru);
+        pdf.line(lx - w1 / 2, ny + 1, lx + w1 / 2, ny + 1); pdf.line(rx - w2 / 2, ny + 1, rx + w2 / 2, ny + 1);
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8.5);
+        pdf.text(`NIP. ${nipKepsek}`, lx, ny + 5.5, { align: 'center' });
+        pdf.text(`NIP. ${nipGuru}`, rx, ny + 5.5, { align: 'center' });
+      };
+
+      let first = true;
+      for (const s of list) {
+        if (cetakIdentitas) { if (!first) pdf.addPage(); first = false; drawIdentitas(s); }
+        if (cetakRekap) { if (!first) pdf.addPage(); first = false; drawRekap(s); }
+      }
+      const tahunFile = ctx.activeTahun.replace('/', '_');
+      if (list.length === 1) {
+        pdf.save(`Buku_Induk_${list[0].nama.replace(/ /g, '_')}_${ctx.activeSemester}_${tahunFile}.pdf`);
+        showToast(`✅ Buku Induk ${list[0].nama} berhasil diunduh!`, 'success');
+      } else {
+        pdf.save(`Buku_Induk_${ctx.loggedInKelas.replace(' ', '_')}_${ctx.activeSemester}_${tahunFile}.pdf`);
+        showToast(`✅ Buku Induk ${list.length} siswa berhasil diunduh!`, 'success');
+      }
     } catch (error) {
       console.error(error);
       showToast('Gagal membuat PDF Buku Induk', 'error');
     }
+    setPrinting(false);
   };
+
+  const renderCetakOpts = () => (
+    <div className="flex flex-wrap items-center gap-3 text-xs">
+      <label className="flex items-center gap-1.5 font-bold cursor-pointer"><input type="checkbox" checked={cetakIdentitas} onChange={e => setCetakIdentitas(e.target.checked)} /> Identitas (A–D)</label>
+      <label className="flex items-center gap-1.5 font-bold cursor-pointer"><input type="checkbox" checked={cetakRekap} onChange={e => setCetakRekap(e.target.checked)} /> Rekap Capaian Belajar</label>
+    </div>
+  );
+
+  // ====== REVIEW (pratinjau data di layar, tanpa PDF) ======
+  const renderReview = (s) => {
+    const f = siswaToForm(s);
+    const wajib = [['nama','Nama lengkap'],['nis','NIS'],['nisn','NISN'],['nik','NIK'],['tempatLahir','Tempat lahir'],['tglLahir','Tanggal lahir'],
+      ['agama','Agama'],['jalan','Alamat (jalan)'],['desa','Desa/Kelurahan'],['kecamatan','Kecamatan'],
+      ['namaAyah','Nama ayah'],['pekerjaanAyah','Pekerjaan ayah'],['namaIbu','Nama ibu'],['pekerjaanIbu','Pekerjaan ibu']];
+    const kosong = wajib.filter(([k]) => !String(f[k] || '').trim()).map(([, l]) => l);
+    const th = 'p-2 text-xs font-bold text-slate-500 bg-slate-50 border border-slate-200';
+    const td = 'p-2 text-xs text-slate-700 border border-slate-200 align-top';
+    const judul = (t) => <h4 className="text-xs font-black text-purple-800 bg-purple-50 px-3 py-1.5 rounded-lg">{t}</h4>;
+    const sub = (t) => <p className="text-[11px] font-bold italic text-slate-500 mt-2 mb-1">{t}</p>;
+    return (
+      <div className="space-y-4">
+        <div className="text-xs text-slate-500">
+          <b className="text-slate-700">{s.nama}</b> · {ctx.loggedInKelas} · TA {ctx.activeTahun}. Ini pratinjau isi PDF Buku Induk (Semester 1 dan 2 berdampingan).
+          {!isGenap && <span className="block mt-1 text-amber-600 font-semibold">Semester Genap belum berlangsung, jadi kolom Semester 2 masih kosong — itu normal.</span>}
+        </div>
+
+        <div className="space-y-2">
+          {judul('Identitas Peserta Didik (Bagian A–D di PDF)')}
+          {kosong.length === 0
+            ? <p className="text-xs font-bold text-emerald-600">✓ Data identitas utama sudah lengkap.</p>
+            : <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg p-2"><b>Belum diisi:</b> {kosong.join(', ')}. Lengkapi lewat menu Data Siswa → tombol “Lengkap”.</p>}
+          <p className="text-[11px] text-slate-400">Bagian D (diterima, pindah, ijazah) dan pas foto diisi manual dan boleh kosong sampai waktunya.</p>
+        </div>
+
+        <div className="space-y-2">
+          {judul('A. Nilai Akhir Mata Pelajaran')}
+          <div className="overflow-x-auto"><table className="w-full border-collapse">
+            <thead><tr><th className={th + ' w-10'}>No</th><th className={th + ' text-left'}>Mata Pelajaran</th><th className={th + ' w-32'}>Semester 1 (Ganjil)</th><th className={th + ' w-32'}>Semester 2 (Genap)</th></tr></thead>
+            <tbody>{bukuIndukMapelList.map((m, i) => (
+              <tr key={m.key}><td className={td + ' text-center'}>{i + 1}</td><td className={td}>{m.label}{m.star ? ' ' + m.star : ''}</td>
+                <td className={td + ' text-center font-bold'}>{nilaiTxt(getNilaiAkhir(s.id, m.key, 'Ganjil'))}</td>
+                <td className={td + ' text-center font-bold'}>{nilaiTxt(getNilaiAkhir(s.id, m.key, 'Genap'))}</td></tr>
+            ))}</tbody>
+          </table></div>
+        </div>
+
+        <div className="space-y-1">
+          {judul('B. Kokurikuler')}
+          {BI_SEMESTER.map(sm => { const k = getKokurikulerList(s, sm.key); return (
+            <div key={sm.key}>{sub(sm.label)}
+              {k.length ? <ul className="list-decimal pl-5 space-y-1 text-xs text-slate-700">{k.map((d, i) => <li key={i}>{d}</li>)}</ul>
+                : <p className="text-xs text-slate-400 italic">Belum ada data kokurikuler.</p>}
+            </div>); })}
+        </div>
+
+        <div className="space-y-1">
+          {judul('C. Ekstrakurikuler')}
+          {(() => {
+            const eG = getEkstraList(s, 'Ganjil'), eN = getEkstraList(s, 'Genap');
+            const nm = []; [...eG, ...eN].forEach(x => { if (!nm.includes(x.nama)) nm.push(x.nama); });
+            if (!nm.length) return <p className="text-xs text-slate-400 italic">Belum ada penilaian ekstrakurikuler.</p>;
+            return (
+              <div className="overflow-x-auto"><table className="w-full border-collapse">
+                <thead><tr><th className={th + ' w-10'}>No</th><th className={th + ' text-left'}>Kegiatan</th><th className={th + ' w-32'}>Semester 1 (Ganjil)</th><th className={th + ' w-32'}>Semester 2 (Genap)</th></tr></thead>
+                <tbody>{nm.map((n, i) => (
+                  <tr key={n}><td className={td + ' text-center'}>{i + 1}</td><td className={td + ' font-semibold'}>{n}</td>
+                    <td className={td + ' text-center font-bold'}>{(eG.find(x => x.nama === n) || {}).predikat || '-'}</td>
+                    <td className={td + ' text-center font-bold'}>{(eN.find(x => x.nama === n) || {}).predikat || '-'}</td></tr>
+                ))}</tbody>
+              </table></div>
+            );
+          })()}
+        </div>
+
+        <div className="space-y-2">
+          {judul('D. Ketidakhadiran & Keputusan')}
+          <div className="overflow-x-auto"><table className="w-full border-collapse">
+            <thead><tr><th className={th + ' text-left'}>Ketidakhadiran</th><th className={th + ' w-36'}>Semester 1 (Ganjil)</th><th className={th + ' w-36'}>Semester 2 (Genap)</th></tr></thead>
+            <tbody>{[['Sakit (hari)', 'sakit'], ['Izin (hari)', 'izin'], ['Tanpa Keterangan (hari)', 'alpha']].map(([lb, k]) => (
+              <tr key={k}><td className={td}>{lb}</td><td className={td + ' text-center font-bold'}>{getAbsensiRecap(s.id, 'Ganjil')[k]}</td><td className={td + ' text-center font-bold'}>{getAbsensiRecap(s.id, 'Genap')[k]}</td></tr>
+            ))}</tbody>
+          </table></div>
+          <p className="text-xs text-slate-600">Keputusan: <b>{keputusanText(getKeputusan(s)) || 'belum ditentukan'}</b></p>
+        </div>
+      </div>
+    );
+  };
+
+  const reviewModal = reviewSiswa ? (
+    <WideModal isOpen={true} onClose={() => setReviewSiswa(null)} title={`Review Buku Induk — ${reviewSiswa.nama}`}>
+      {renderReview(students.find(x => x.id === reviewSiswa.id) || reviewSiswa)}
+      <div className="flex justify-end gap-2 pt-4 mt-4 border-t border-slate-100">
+        <button onClick={() => setReviewSiswa(null)} className="px-4 py-2 border border-slate-200 rounded-xl font-bold text-slate-600 hover:bg-slate-50 text-sm">Tutup</button>
+        {isGenap && <button onClick={() => { const x = students.find(y => y.id === reviewSiswa.id) || reviewSiswa; setReviewSiswa(null); handleCetak([x]); }} disabled={printing} className="px-5 py-2 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 text-sm flex items-center gap-1.5 disabled:opacity-60"><Download size={14}/> Cetak PDF</button>}
+      </div>
+    </WideModal>
+  ) : null;
+
+  const catatanModal = showCatatan ? (
+    <WideModal isOpen={true} onClose={() => { setShowCatatan(false); setCatatanMassal({}); }} title={`Catatan Wali Kelas — ${ctx.activeSemester} ${ctx.activeTahun}`}>
+      <div className="space-y-2">
+        <p className="text-[11px] text-slate-500">Ketik catatan tiap siswa. Tersimpan otomatis saat Anda pindah ke kolom lain dan tampil di Rapor.</p>
+        {[...(students || [])].sort((a, b) => a.nama.localeCompare(b.nama)).map((s, i) => (
+          <div key={s.id} className="border border-slate-100 rounded-lg p-2">
+            <p className="text-xs font-bold text-slate-700 mb-1">{i + 1}. {s.nama}</p>
+            <textarea rows={2} value={catatanMassal[s.id] ?? getCatatan(s)}
+              onChange={e => setCatatanMassal(p => ({ ...p, [s.id]: e.target.value }))}
+              onBlur={() => { const v = catatanMassal[s.id]; if (v !== undefined && v !== getCatatan(s)) simpanCatatan(s, v); }}
+              className="w-full bg-slate-50 border border-slate-200 p-2 rounded-lg text-xs outline-none focus:ring-2 focus:ring-purple-500" />
+          </div>
+        ))}
+        <div className="flex justify-end pt-2">
+          <button onClick={() => { setShowCatatan(false); setCatatanMassal({}); }} className="px-5 py-2 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 text-sm">Selesai</button>
+        </div>
+      </div>
+    </WideModal>
+  ) : null;
 
   // ====== DETAIL SISWA ======
   if (selectedSiswa) {
-    const rows = buildRows(selectedSiswa.id);
     return (
       <div className="max-w-3xl mx-auto space-y-4 pb-10 animate-fade-in">
+        {reviewModal}{catatanModal}
         <div className="rounded-2xl p-3 md:p-4 flex items-center justify-between" style={{background:'linear-gradient(135deg,#5b21b6 0%,#6d28d9 55%,#4338ca 100%)'}}>
           <div>
             <button onClick={() => setSelectedSiswa(null)} className="text-purple-200 text-xs font-bold mb-1 hover:text-white transition">← Kembali ke Daftar Siswa</button>
-            <h2 className="text-base font-black text-white">Buku Induk — {selectedSiswa.nama}</h2>
+            <h2 className="text-base font-black text-white">Rapor dan Buku Induk — {selectedSiswa.nama}</h2>
             <p className="text-purple-200 text-xs mt-0.5">{ctx.loggedInKelas} · {ctx.activeSemester} · {ctx.activeTahun}</p>
           </div>
           <FileText className="text-white/40" size={32} />
@@ -7034,17 +9485,9 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
             <div><span className="text-slate-400 block text-xs">Kelas</span><span className="font-bold text-slate-800">{ctx.loggedInKelas}</span></div>
             <div><span className="text-slate-400 block text-xs">NIS / NISN</span><span className="font-bold text-slate-800">{selectedSiswa.nis||'-'} / {selectedSiswa.nisn||'-'}</span></div>
             <div><span className="text-slate-400 block text-xs">Semester / Tahun</span><span className="font-bold text-slate-800">{ctx.activeSemester} · {ctx.activeTahun}</span></div>
-            <div><span className="text-slate-400 block text-xs">Peringkat di Kelas</span><span className="font-bold text-purple-700">{rankingMap[selectedSiswa.id] ? `Ke-${rankingMap[selectedSiswa.id]} dari ${Object.keys(rankingMap).length} siswa` : '-'}</span></div>
-            <div><span className="text-slate-400 block text-xs">Rata-rata Nilai</span><span className="font-bold text-purple-700">{getRataRata(selectedSiswa.id) !== null ? getRataRata(selectedSiswa.id).toFixed(1) : '-'}</span></div>
+            <div><span className="text-slate-400 block text-xs">Peringkat ({ctx.activeSemester})</span><span className="font-bold text-purple-700">{rankingMap[selectedSiswa.id] ? `Ke-${rankingMap[selectedSiswa.id]} dari ${Object.keys(rankingMap).length} siswa` : '-'}</span></div>
+            <div><span className="text-slate-400 block text-xs">Rata-rata Nilai ({ctx.activeSemester})</span><span className="font-bold text-purple-700">{getRataRata(selectedSiswa.id) !== null ? getRataRata(selectedSiswa.id).toFixed(1) : '-'}</span></div>
           </div>
-
-          <div>
-            <label className="block text-sm font-bold text-slate-600 mb-1">Tanggal Buku Induk</label>
-            <input type="date" value={tanggalBuku} onChange={e => setTanggalBuku(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500 text-sm" />
-            <p className="text-[11px] text-slate-400 mt-1">Tanggal ini akan dicetak pada bagian tanda tangan PDF.</p>
-          </div>
-
 
           <div className="overflow-x-auto border border-slate-200 rounded-xl">
             <table className="w-full text-sm">
@@ -7052,17 +9495,17 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
                 <tr style={{background:'linear-gradient(135deg,#5b21b6,#4338ca)'}}>
                   <th className="text-center p-3 text-white font-bold w-14">No</th>
                   <th className="text-left p-3 text-white font-bold">Mata Pelajaran</th>
-                  <th className="text-center p-3 text-white font-bold w-28">Nilai</th>
+                  <th className="text-center p-3 text-white font-bold w-28">Sem 1 (Ganjil)</th>
+                  <th className="text-center p-3 text-white font-bold w-28">Sem 2 (Genap)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {rows.map((r, i) => (
-                  <tr key={i}>
-                    <td className="p-2.5 text-center font-bold text-slate-500">{r.no}</td>
-                    <td className="p-2.5 text-slate-700">{r.label}</td>
-                    <td className="p-2.5 text-center font-bold text-purple-700">
-                      {r.nilai !== null ? Math.round(r.nilai) : '-'}
-                    </td>
+                {bukuIndukMapelList.map((m, i) => (
+                  <tr key={m.key}>
+                    <td className="p-2.5 text-center font-bold text-slate-500">{i + 1}</td>
+                    <td className="p-2.5 text-slate-700">{m.label}{m.star ? ' ' + m.star : ''}</td>
+                    <td className="p-2.5 text-center font-bold text-purple-700">{nilaiTxt(getNilaiAkhir(selectedSiswa.id, m.key, 'Ganjil'))}</td>
+                    <td className="p-2.5 text-center font-bold text-purple-700">{nilaiTxt(getNilaiAkhir(selectedSiswa.id, m.key, 'Genap'))}</td>
                   </tr>
                 ))}
               </tbody>
@@ -7071,26 +9514,17 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
 
           <div>
             <p className="text-xs font-bold text-slate-500 mb-2 uppercase tracking-wide">Rekap Kehadiran</p>
-            <div className="grid grid-cols-3 gap-2">
-              {(() => { const rec = getAbsensiRecap(selectedSiswa.id); return (
-                <>
-                  <div className="bg-amber-50 border border-amber-100 rounded-xl p-3 text-center">
-                    <p className="text-[11px] text-amber-600 font-bold">Sakit</p>
-                    <p className="text-xl font-black text-amber-700">{rec.sakit}</p>
-                  </div>
-                  <div className="bg-blue-50 border border-blue-100 rounded-xl p-3 text-center">
-                    <p className="text-[11px] text-blue-600 font-bold">Izin</p>
-                    <p className="text-xl font-black text-blue-700">{rec.izin}</p>
-                  </div>
-                  <div className="bg-red-50 border border-red-100 rounded-xl p-3 text-center">
-                    <p className="text-[11px] text-red-600 font-bold">Alpha</p>
-                    <p className="text-xl font-black text-red-700">{rec.alpha}</p>
-                  </div>
-                </>
-              ); })()}
+            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              <table className="w-full text-xs">
+                <thead><tr className="bg-slate-50 text-slate-500"><th className="p-2 text-left font-bold">Semester</th><th className="p-2 font-bold text-amber-600">Sakit</th><th className="p-2 font-bold text-blue-600">Izin</th><th className="p-2 font-bold text-red-600">Alpha</th></tr></thead>
+                <tbody className="divide-y divide-slate-100">
+                  {BI_SEMESTER.map(sm => { const r = getAbsensiRecap(selectedSiswa.id, sm.key); return (
+                    <tr key={sm.key}><td className="p-2 font-semibold text-slate-700">{sm.label}</td><td className="p-2 text-center font-black text-amber-700">{r.sakit}</td><td className="p-2 text-center font-black text-blue-700">{r.izin}</td><td className="p-2 text-center font-black text-red-700">{r.alpha}</td></tr>
+                  ); })}
+                </tbody>
+              </table>
             </div>
           </div>
-
 
           {hasFootnotes && (
             <div className="text-[11px] text-slate-400 italic space-y-0.5 px-1">
@@ -7104,11 +9538,58 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="rounded-xl border border-purple-100 bg-purple-50/50 p-3 space-y-2">
+            <p className="text-xs font-bold text-purple-800">Keputusan Semester 2 {isKelasAkhir ? '(Kelulusan Kelas 6)' : '(Kenaikan Kelas)'}</p>
+            <select value={getKeputusan(siswaAktif)} disabled={!isGenap} onChange={e => handleKeputusan(siswaAktif, e.target.value)}
+              className="w-full bg-white border border-slate-200 p-2.5 rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-500 disabled:bg-slate-100 disabled:text-slate-400">
+              <option value="">— Belum ditentukan —</option>
+              {keputusanOptions.map(o => <option key={o.v} value={o.v}>{o.t}</option>)}
+            </select>
+            {!isGenap && <p className="text-[11px] text-amber-600 font-semibold">Dropdown aktif saat semester Genap (semester 2) dipilih.</p>}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 p-3 space-y-2">
+            <p className="text-xs font-bold text-slate-700">Rapor {ctx.activeSemester} · Catatan Wali Kelas</p>
+            <textarea rows={3} value={catatanDraft} onChange={e => setCatatanDraft(e.target.value)}
+              onBlur={() => { if (siswaAktif && catatanDraft !== getCatatan(siswaAktif)) simpanCatatan(siswaAktif, catatanDraft); }}
+              placeholder="Tulis catatan wali kelas untuk rapor semester ini..."
+              className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm outline-none focus:ring-2 focus:ring-purple-500" />
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs font-bold text-slate-500">Tanggal Rapor</label>
+              <input type="date" value={tanggalRapor} onChange={e => setTanggalRapor(e.target.value)} className="bg-slate-50 border border-slate-200 p-1.5 rounded-lg text-xs font-bold outline-none" />
+              <span className="text-[11px] text-slate-400">Catatan tersimpan otomatis.</span>
+            </div>
+          </div>
+
+          {isGenap ? (
+            <>
+              <div>
+                <label className="block text-sm font-bold text-slate-600 mb-1">Tanggal Buku Induk</label>
+                <input type="date" value={tanggalBuku} onChange={e => setTanggalBuku(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500 text-sm" />
+                <p className="text-[11px] text-slate-400 mt-1">Tanggal ini akan dicetak pada bagian tanda tangan PDF.</p>
+              </div>
+              <div className="bg-slate-50 border border-slate-100 rounded-xl p-3">{renderCetakOpts()}</div>
+            </>
+          ) : (
+            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-100 rounded-xl p-3 font-semibold">
+              Semester Ganjil: Buku Induk hanya bisa direview. Cetak PDF tersedia setelah semester Genap dipilih (PDF memuat Semester 1 dan 2 berdampingan).
+            </p>
+          )}
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
             <button onClick={() => setSelectedSiswa(null)} className="px-4 py-2.5 border border-slate-200 rounded-xl font-bold text-slate-600 hover:bg-slate-50 transition">Tutup</button>
-            <button onClick={() => handleCetakPDF(selectedSiswa)} className="px-5 py-2.5 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 transition shadow-lg shadow-purple-200 flex items-center gap-2">
-              <Download size={16}/> Cetak PDF
+            <button onClick={() => handleCetakRapor([siswaAktif])} disabled={printingRapor} className="px-5 py-2.5 bg-emerald-600 text-white rounded-xl font-bold hover:bg-emerald-700 transition flex items-center gap-2 disabled:opacity-60">
+              <Download size={16}/> {printingRapor ? 'Menyiapkan...' : 'Cetak Rapor'}
             </button>
+            <button onClick={() => setReviewSiswa(selectedSiswa)} className="px-5 py-2.5 bg-indigo-50 text-indigo-700 border border-indigo-100 rounded-xl font-bold hover:bg-indigo-100 transition flex items-center gap-2">
+              <Eye size={16}/> Review Buku Induk
+            </button>
+            {isGenap && (
+              <button onClick={() => handleCetak([siswaAktif])} disabled={printing} className="px-5 py-2.5 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 transition shadow-lg shadow-purple-200 flex items-center gap-2 disabled:opacity-60">
+                <Download size={16}/> {printing ? 'Menyiapkan...' : 'Cetak PDF Buku Induk'}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -7118,9 +9599,32 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
   // ====== DAFTAR SISWA ======
   return (
     <div className="max-w-3xl mx-auto space-y-4 pb-10 animate-fade-in">
+      {reviewModal}{catatanModal}
       <div className="rounded-2xl p-3 md:p-4" style={{background:'linear-gradient(135deg,#5b21b6 0%,#6d28d9 55%,#4338ca 100%)'}}>
-        <h2 className="text-base font-black text-white">Buku Induk</h2>
-        <p className="text-purple-200 text-xs mt-0.5">Rekap nilai akhir seluruh mata pelajaran per siswa · {ctx.activeSemester} · {ctx.activeTahun} · {ctx.loggedInKelas} · {students.length} Siswa</p>
+        <h2 className="text-base font-black text-white">Rapor dan Buku Induk</h2>
+        <p className="text-purple-200 text-xs mt-0.5">{isGenap ? 'Cetak Buku Induk per siswa' : 'Review Buku Induk per siswa'} · {ctx.activeSemester} · {ctx.activeTahun} · {ctx.loggedInKelas} · {students.length} Siswa</p>
+        {isGenap ? (
+          <div className="flex flex-wrap items-center gap-3 mt-3 text-white">
+            <div className="bg-white/15 rounded-xl px-3 py-1.5">{renderCetakOpts()}</div>
+            <input type="date" value={tanggalBuku} onChange={e => setTanggalBuku(e.target.value)} className="bg-white/90 text-slate-800 rounded-lg px-2 py-1 text-xs font-bold outline-none" />
+            <button onClick={() => handleCetak([...(students || [])].sort((x, y) => x.nama.localeCompare(y.nama)))} disabled={printing}
+              className="flex items-center gap-1.5 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition disabled:opacity-60">
+              <Download size={13}/> {printing ? 'Menyiapkan...' : 'Cetak Semua Siswa (PDF)'}
+            </button>
+          </div>
+        ) : (
+          <p className="mt-3 text-[11px] font-semibold text-amber-200 bg-white/10 rounded-xl px-3 py-2">Semester Ganjil: hanya tersedia Review untuk mengecek data. Cetak PDF aktif di semester Genap (memuat Semester 1 dan 2 berdampingan).</p>
+        )}
+        <div className="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-white/20 text-white">
+          <span className="text-xs font-bold">Rapor {ctx.activeSemester}:</span>
+          <input type="date" value={tanggalRapor} onChange={e => setTanggalRapor(e.target.value)} className="bg-white/90 text-slate-800 rounded-lg px-2 py-1 text-xs font-bold outline-none" />
+          <button onClick={muatNilaiMapel} disabled={memuatMapel} className="flex items-center gap-1.5 bg-white/15 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-white/25 transition disabled:opacity-60">{memuatMapel ? 'Memuat...' : '↻ Muat Ulang Nilai Mapel'}</button>
+          <button onClick={() => { setCatatanMassal({}); setShowCatatan(true); }} className="flex items-center gap-1.5 bg-white/15 border border-white/30 text-white px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-white/25 transition">📝 Catatan Wali Kelas</button>
+          <button onClick={() => handleCetakRapor([...(students || [])].sort((x, y) => x.nama.localeCompare(y.nama)))} disabled={printingRapor}
+            className="flex items-center gap-1.5 bg-emerald-400 text-emerald-950 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-emerald-300 transition disabled:opacity-60">
+            <Download size={13}/> {printingRapor ? 'Menyiapkan...' : 'Cetak Rapor Semua Siswa'}
+          </button>
+        </div>
       </div>
 
       <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100">
@@ -7135,7 +9639,7 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
           <div className="space-y-1.5">
             {filteredStudents.map((s, idx) => {
               const totalMapel = bukuIndukMapelList.length;
-              const adaNilai = bukuIndukMapelList.filter(m => getNilaiAkhir(s.id, m.key) !== null).length;
+              const adaNilai = bukuIndukMapelList.filter(m => getNilaiAkhir(s.id, m.key, ctx.activeSemester) !== null).length;
               return (
                 <button key={s.id} onClick={() => setSelectedSiswa(s)}
                   className="w-full flex items-center justify-between p-2 rounded-lg border border-slate-100 hover:border-purple-200 hover:bg-purple-50/50 transition text-left">
@@ -7173,3 +9677,1417 @@ const BukuIndukSection = ({ students, grades, attendance, ctx, showToast, profil
 };
 
 // end of App
+// ============================================================================
+// ============================================================================
+//   ROLE KEPALA SEKOLAH — Portal Monitoring, Verifikasi, Evaluasi & Laporan
+//   Semua kode di bawah ini BARU. Tidak ada satupun komponen/logic Guru di
+//   atas yang diubah perilakunya — portal ini murni dipasang berdampingan.
+// ============================================================================
+// ============================================================================
+
+// Util kecil khusus portal Kepala Sekolah
+const kepsekBulanIndo = (tgl) => {
+  if (!tgl) return '-';
+  try { return new Date(tgl + 'T00:00:00').toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }); }
+  catch (e) { return tgl; }
+};
+const kepsekBulanKey = (tgl) => (tgl && tgl.length >= 7) ? tgl.slice(0, 7) : '';
+const kepsekInitial = (nama) => (nama || '?').trim().charAt(0).toUpperCase();
+
+// Kartu statistik kecil dipakai di Dashboard & Monitoring
+const KepsekStatCard = ({ icon: Icon, label, value, sub, color = 'purple', onClick }) => {
+  const palette = {
+    purple: { bg: 'linear-gradient(135deg,#ede9fe,#ddd6fe)', text: '#5b21b6', icon: '#7c3aed' },
+    green:  { bg: 'linear-gradient(135deg,#dcfce7,#bbf7d0)', text: '#166534', icon: '#16a34a' },
+    amber:  { bg: 'linear-gradient(135deg,#fef3c7,#fde68a)', text: '#92400e', icon: '#d97706' },
+    red:    { bg: 'linear-gradient(135deg,#fee2e2,#fecaca)', text: '#991b1b', icon: '#dc2626' },
+    blue:   { bg: 'linear-gradient(135deg,#dbeafe,#bfdbfe)', text: '#1e3a8a', icon: '#2563eb' },
+  }[color] || {};
+  return (
+    <button onClick={onClick} disabled={!onClick}
+      className={`text-left w-full bg-white rounded-2xl p-4 border border-purple-100 shadow-sm ${onClick ? 'hover:shadow-md hover:-translate-y-0.5 active:scale-[0.98] transition-all cursor-pointer' : ''}`}>
+      <div className="flex items-center justify-between mb-2">
+        <div className="w-9 h-9 rounded-xl flex items-center justify-center" style={{ background: palette.bg }}>
+          <Icon size={18} style={{ color: palette.icon }} />
+        </div>
+        {onClick && <ChevronRight size={16} className="text-slate-300" />}
+      </div>
+      <p className="text-2xl font-black text-slate-800 leading-none">{value}</p>
+      <p className="text-xs font-bold text-slate-500 mt-1">{label}</p>
+      {sub && <p className="text-[10px] text-slate-400 mt-0.5">{sub}</p>}
+    </button>
+  );
+};
+
+// Badge status hadir/belum untuk satu guru pada hari ini
+const KepsekBadge = ({ ok, yes = 'Sudah', no = 'Belum' }) => (
+  <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${ok ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-600'}`}>
+    <span className={`w-1.5 h-1.5 rounded-full ${ok ? 'bg-green-500' : 'bg-red-500'}`}></span>
+    {ok ? yes : no}
+  </span>
+);
+
+// ==========================================
+// PORTAL UTAMA KEPALA SEKOLAH
+// ==========================================
+function KepsekPortal({ onLogout, appSettings }) {
+  const [activeTab, setActiveTab] = React.useState('dashboard');
+  const [isSidebarOpen, setIsSidebarOpen] = React.useState(false);
+
+  // Toast internal (mandiri, tidak numpang ke state Guru)
+  const [toasts, setToasts] = React.useState([]);
+  const showToast = React.useCallback((message, type = 'success') => {
+    const id = generateId();
+    setToasts(prev => [...prev, { id, message, type }]);
+    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 3000);
+  }, []);
+
+  // Tahun & semester yang sedang diamati Kepala Sekolah (tersimpan di Firestore-nya sendiri)
+  const [activeTahun, setActiveTahun] = React.useState('2025/2026');
+  const [activeSemester, setActiveSemester] = React.useState('Ganjil');
+  const [showTahunInput, setShowTahunInput] = React.useState(false);
+  const [customTahunInput, setCustomTahunInput] = React.useState('');
+
+  // Profil & pengaturan milik akun Kepala Sekolah sendiri
+  const [settings, setSettings] = React.useState({
+    logoUrl: appSettings?.logoUrl || '', namaSekolah: appSettings?.namaSekolah || 'SD NEGERI NUSANTARA',
+    kotaTandatangan: appSettings?.kotaTandatangan || '', password: KEPSEK_DEFAULT_PASSWORD,
+  });
+  const [profile, setProfile] = React.useState({ nama: '', nip: '', foto: '' });
+
+  // Data seluruh Guru (9 akun: 6 kelas + 3 guru mapel)
+  const emptyRoster = () => Object.fromEntries(KEPSEK_ROSTER.map(r => [r.dbId, {
+    ...r, students: [], attendance: [], journals: [], tools: [], grades: [], profile: {}, settingsDoc: {}, loaded: false,
+  }]));
+  const [roster, setRoster] = React.useState(emptyRoster);
+
+  // Data milik Kepala Sekolah sendiri: evaluasi kinerja, catatan tindak lanjut, verifikasi
+  const [evaluasiList, setEvaluasiList] = React.useState([]);
+  const [catatanList, setCatatanList] = React.useState([]);
+  const [verifikasiList, setVerifikasiList] = React.useState([]);
+
+  const [loadingRoster, setLoadingRoster] = React.useState(true);
+
+  // ── Ambil pengaturan, tahun/semester, dan koleksi milik Kepala Sekolah ──
+  React.useEffect(() => {
+    const unsub1 = onSnapshot(doc(db, 'users', KEPSEK_DB_ID, 'data', 'settings'), snap => {
+      if (snap.exists()) setSettings(prev => ({ ...prev, ...snap.data() }));
+    });
+    const unsub2 = onSnapshot(doc(db, 'users', KEPSEK_DB_ID, 'data', 'tahunSemester'), snap => {
+      if (snap.exists()) {
+        const d = snap.data();
+        if (d.tahun) setActiveTahun(d.tahun);
+        if (d.semester) setActiveSemester(d.semester);
+      }
+    });
+    const unsub3 = onSnapshot(collection(db, 'users', KEPSEK_DB_ID, 'evaluasiKinerja'), snap => {
+      setEvaluasiList(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    const unsub4 = onSnapshot(collection(db, 'users', KEPSEK_DB_ID, 'catatanTindakLanjut'), snap => {
+      setCatatanList(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    const unsub5 = onSnapshot(collection(db, 'users', KEPSEK_DB_ID, 'verifikasi'), snap => {
+      setVerifikasiList(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    return () => { unsub1(); unsub2(); unsub3(); unsub4(); unsub5(); };
+  }, []);
+
+  // ── Profil Kepala Sekolah tersimpan per-tahun (mengikuti pola Guru) ──
+  React.useEffect(() => {
+    const profileDocId = `profile_${activeTahun.replace('/', '_')}`;
+    const unsub = onSnapshot(doc(db, 'users', KEPSEK_DB_ID, 'data', profileDocId), snap => {
+      setProfile(snap.exists() ? snap.data() : { nama: '', nip: '', foto: '' });
+    });
+    return () => unsub();
+  }, [activeTahun]);
+
+  // ── Berlangganan data dasar (siswa/absensi/jurnal/perangkat/nilai/pengaturan) seluruh Guru ──
+  React.useEffect(() => {
+    const unsubs = [];
+    let loadedCount = 0;
+    const totalToLoad = KEPSEK_ROSTER.length;
+    KEPSEK_ROSTER.forEach(r => {
+      let firstLoadDone = false;
+      const markLoaded = () => { if (!firstLoadDone) { firstLoadDone = true; loadedCount++; if (loadedCount >= totalToLoad) setLoadingRoster(false); } };
+
+      unsubs.push(onSnapshot(collection(db, 'users', r.dbId, 'students'), snap => {
+        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setRoster(prev => ({ ...prev, [r.dbId]: { ...prev[r.dbId], students: list } }));
+        markLoaded();
+      }, () => markLoaded()));
+
+      unsubs.push(onSnapshot(collection(db, 'users', r.dbId, 'attendance'), snap => {
+        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setRoster(prev => ({ ...prev, [r.dbId]: { ...prev[r.dbId], attendance: list } }));
+      }, () => {}));
+
+      unsubs.push(onSnapshot(collection(db, 'users', r.dbId, 'journals'), snap => {
+        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setRoster(prev => ({ ...prev, [r.dbId]: { ...prev[r.dbId], journals: list } }));
+      }, () => {}));
+
+      unsubs.push(onSnapshot(collection(db, 'users', r.dbId, 'tools'), snap => {
+        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setRoster(prev => ({ ...prev, [r.dbId]: { ...prev[r.dbId], tools: list } }));
+      }, () => {}));
+
+      unsubs.push(onSnapshot(collection(db, 'users', r.dbId, 'grades'), snap => {
+        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setRoster(prev => ({ ...prev, [r.dbId]: { ...prev[r.dbId], grades: list } }));
+      }, () => {}));
+
+      unsubs.push(onSnapshot(doc(db, 'users', r.dbId, 'data', 'settings'), snap => {
+        setRoster(prev => ({ ...prev, [r.dbId]: { ...prev[r.dbId], settingsDoc: snap.exists() ? snap.data() : {} } }));
+      }, () => {}));
+    });
+    return () => unsubs.forEach(u => u());
+  }, []);
+
+  // ── Profil tiap Guru mengikuti tahun ajaran yang sedang diamati Kepala Sekolah ──
+  React.useEffect(() => {
+    const profileDocId = `profile_${activeTahun.replace('/', '_')}`;
+    const unsubs = KEPSEK_ROSTER.map(r => onSnapshot(doc(db, 'users', r.dbId, 'data', profileDocId), snap => {
+      setRoster(prev => ({ ...prev, [r.dbId]: { ...prev[r.dbId], profile: snap.exists() ? snap.data() : {} } }));
+    }, () => {}));
+    return () => unsubs.forEach(u => u());
+  }, [activeTahun]);
+
+  // ── Data siap-pakai (sudah difilter tahun/semester) untuk setiap Guru ──
+  const rosterArr = React.useMemo(() => {
+    const todayStr = getTodayDate();
+    const bulanIni = todayStr.slice(0, 7);
+    return KEPSEK_ROSTER.map(r => {
+      const d = roster[r.dbId] || {};
+      const students = (d.students || []).filter(s => s.tahun === activeTahun);
+      const attendance = (d.attendance || []).filter(a => a.tahun === activeTahun && a.semester === activeSemester);
+      const journals = (d.journals || []).filter(j => j.tahun === activeTahun && j.semester === activeSemester);
+      const tools = (d.tools || []).filter(t => t.tahun === activeTahun && t.semester === activeSemester);
+      const grades = (d.grades || []).filter(g => g.tahun === activeTahun && g.semester === activeSemester);
+      const attToday = attendance.filter(a => a.tanggal === todayStr);
+      const jurnalBulanIni = journals.filter(j => kepsekBulanKey(j.tanggal) === bulanIni);
+      const jurnalTerbaru = [...journals].sort((a, b) => (b.tanggal || '').localeCompare(a.tanggal || ''))[0] || null;
+      // Kelengkapan nilai: proporsi siswa yang sudah punya minimal satu nilai sumatif tercatat
+      const siswaAdaNilai = new Set(grades.filter(g => Object.keys(g).some(k => k.startsWith('s') && g[k] !== '' && g[k] !== undefined)).map(g => g.siswaId));
+      const kelengkapanNilai = students.length ? Math.round((siswaAdaNilai.size / students.length) * 100) : 0;
+      return {
+        ...r,
+        namaGuru: d.profile?.nama || r.label,
+        fotoGuru: d.profile?.foto || '',
+        namaSekolahGuru: d.settingsDoc?.namaSekolah || '',
+        students, attendance, journals, tools, grades,
+        attToday, sudahAbsenHariIni: attToday.length > 0,
+        jurnalBulanIni, jumlahJurnalBulanIni: jurnalBulanIni.length, jurnalTerbaru,
+        jumlahTools: tools.length, kelengkapanNilai,
+      };
+    });
+  }, [roster, activeTahun, activeSemester]);
+
+  const totalSiswa = rosterArr.filter(r => r.jenis === 'kelas').reduce((sum, r) => sum + r.students.length, 0);
+  // Lookup nama siswa lintas akun: akun Guru Mapel tidak punya koleksi siswa sendiri,
+  // mereka mengacu ke siswa milik 6 kelas melalui field siswaId+kelas.
+  const allStudentsFlat = React.useMemo(() => rosterArr.filter(r => r.jenis === 'kelas').flatMap(r => r.students), [rosterArr]);
+  const studentsById = React.useMemo(() => Object.fromEntries(allStudentsFlat.map(s => [s.id, s])), [allStudentsFlat]);
+  const guruSudahAbsen = rosterArr.filter(r => r.jenis === 'kelas' && r.sudahAbsenHariIni).length;
+  const guruBelumJurnalBulanIni = rosterArr.filter(r => r.jumlahJurnalBulanIni === 0);
+  const catatanBelumSelesai = catatanList.filter(c => c.status !== 'Selesai');
+  const semuaJurnal = React.useMemo(() =>
+    rosterArr.flatMap(r => r.journals.map(j => ({ ...j, guruLabel: r.namaGuru, guruDbId: r.dbId, kelasLabel: r.kelasLabel })))
+      .sort((a, b) => (b.tanggal || '').localeCompare(a.tanggal || '')), [rosterArr]);
+  const rataRataKinerja = React.useMemo(() => {
+    if (!evaluasiList.length) return null;
+    const nilaiTahun = evaluasiList.filter(e => e.tahun === activeTahun);
+    if (!nilaiTahun.length) return null;
+    const total = nilaiTahun.reduce((s, e) => s + (Number(e.nilaiAkhir) || 0), 0);
+    return Math.round((total / nilaiTahun.length) * 10) / 10;
+  }, [evaluasiList, activeTahun]);
+
+  const handleNavClick = (id) => { setActiveTab(id); setIsSidebarOpen(false); };
+
+  const kepsekNavItems = [
+    { id: 'dashboard', icon: Home, label: 'Dashboard' },
+    { id: 'monitoring', icon: GraduationCap, label: 'Monitoring Guru' },
+    { id: 'absensi', icon: CalendarCheck, label: 'Absensi Siswa' },
+    { id: 'jurnal', icon: BookOpen, label: 'Jurnal Pembelajaran' },
+    { id: 'perangkat', icon: FolderOpen, label: 'Perangkat Pembelajaran' },
+    { id: 'nilai', icon: Award, label: 'Rekap Nilai Sumatif' },
+    { id: 'kinerja', icon: Star, label: 'Penilaian Kinerja Guru' },
+    { id: 'catatan', icon: ClipboardList, label: 'Catatan & Tindak Lanjut' },
+    { id: 'laporan', icon: BarChart3, label: 'Laporan' },
+  ];
+
+  return (
+    <ErrorBoundary>
+    <div className="h-screen flex flex-col overflow-hidden" style={{ background: '#f0ebfa' }}>
+      {/* Toasts */}
+      <div className="fixed top-4 right-4 z-[9999] space-y-2 flex flex-col items-end pointer-events-none">
+        {toasts.map(t => (
+          <div key={t.id} className={`flex items-center gap-2 px-4 py-3 rounded-xl shadow-lg font-bold text-sm pointer-events-auto transition-all animate-fade-in ${t.type === 'error' ? 'bg-red-500 text-white' : 'bg-purple-700 text-white'}`}>
+            {t.type === 'error' ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />} {t.message}
+          </div>
+        ))}
+      </div>
+
+      {/* Header Atas — Purple Gradient, identik dengan tampilan Guru */}
+      <header className="shrink-0 sticky top-0 z-20 px-4 pt-3 pb-4" style={{ background: 'linear-gradient(135deg,#5b21b6 0%,#6d28d9 50%,#4338ca 100%)', boxShadow: '0 4px 20px rgba(109,40,217,0.25)' }}>
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 bg-white/20 rounded-lg flex items-center justify-center">
+              {settings.logoUrl ? <img src={settings.logoUrl} alt="Logo" className="w-6 h-6 object-contain" /> : <Shield size={16} className="text-white" />}
+            </div>
+            <span className="font-black text-white text-sm tracking-wide hidden sm:block">SIAP GURU</span>
+          </div>
+          <div className="bg-white rounded-xl px-3 py-1.5 text-right shadow-sm">
+            <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">{['MINGGU', 'SENIN', 'SELASA', 'RABU', 'KAMIS', 'JUMAT', 'SABTU'][new Date().getDay()]}</p>
+            <LiveClock />
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <div className="relative shrink-0">
+            <div className="w-12 h-12 rounded-xl overflow-hidden border-2 border-white/40 bg-white/20 flex items-center justify-center">
+              {profile?.foto ? <img src={profile.foto} alt="Profil" className="w-full h-full object-cover" /> : <Shield size={22} className="text-white/70" />}
+            </div>
+            <span className="absolute bottom-0 right-0 w-3 h-3 bg-green-400 border-2 border-white rounded-full"></span>
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="text-white font-black text-sm leading-tight truncate">{profile?.nama || 'Kepala Sekolah'}</p>
+            <p className="text-purple-200 text-[10px] font-semibold truncate">Kepala Sekolah</p>
+            <p className="text-purple-300 text-[10px] truncate">{settings.namaSekolah || 'SIAP GURU'}</p>
+          </div>
+          <div className="flex flex-col gap-1 shrink-0">
+            {showTahunInput ? (
+              <div className="flex items-center gap-1">
+                <input type="text" value={customTahunInput} onChange={e => setCustomTahunInput(e.target.value)} placeholder="2031/2032"
+                  className="bg-white/20 border border-white/30 text-white placeholder-white/50 px-2 py-1 rounded-lg text-xs font-bold outline-none w-20" />
+                <button onClick={() => { const val = customTahunInput.trim(); if (/^\d{4}\/\d{4}$/.test(val)) { setActiveTahun(val); setDoc(doc(db, 'users', KEPSEK_DB_ID, 'data', 'tahunSemester'), { tahun: val, semester: activeSemester }, { merge: true }); setShowTahunInput(false); setCustomTahunInput(''); } }} className="bg-white text-purple-700 px-2 py-1 rounded-lg text-xs font-bold">✓</button>
+                <button onClick={() => { setShowTahunInput(false); setCustomTahunInput(''); }} className="bg-white/20 text-white px-2 py-1 rounded-lg text-xs font-bold">✕</button>
+              </div>
+            ) : (
+              <select value={activeTahun} onChange={(e) => { const val = e.target.value; if (val === '__custom__') { setShowTahunInput(true); return; } setActiveTahun(val); setDoc(doc(db, 'users', KEPSEK_DB_ID, 'data', 'tahunSemester'), { tahun: val, semester: activeSemester }, { merge: true }); }} className="bg-white/20 border border-white/30 text-white px-2 py-1 rounded-lg text-xs font-semibold outline-none">
+                {!TAHUN_OPTIONS.includes(activeTahun) && <option value={activeTahun}>{activeTahun}</option>}
+                {TAHUN_OPTIONS.map(t => <option key={t} value={t} style={{ background: '#5b21b6' }}>{t}</option>)}
+                <option value="__custom__" style={{ background: '#5b21b6' }}>+ Tahun Lain</option>
+              </select>
+            )}
+            <select value={activeSemester} onChange={(e) => { const val = e.target.value; setActiveSemester(val); setDoc(doc(db, 'users', KEPSEK_DB_ID, 'data', 'tahunSemester'), { tahun: activeTahun, semester: val }, { merge: true }); }} className="bg-white/20 border border-white/30 text-white px-2 py-1 rounded-lg text-xs font-semibold outline-none">
+              <option value="Ganjil" style={{ background: '#5b21b6' }}>Ganjil</option>
+              <option value="Genap" style={{ background: '#5b21b6' }}>Genap</option>
+            </select>
+          </div>
+        </div>
+      </header>
+
+      <div className="flex flex-1 overflow-hidden relative">
+        {isSidebarOpen && <div className="fixed inset-0 bg-black/40 z-20 md:hidden backdrop-blur-sm" onClick={() => setIsSidebarOpen(false)}></div>}
+
+        <aside className={`fixed md:relative inset-y-0 left-0 z-30 w-56 h-full flex flex-col transition-transform duration-300 ease-in-out ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'} md:translate-x-0`} style={{ background: '#faf7ff', borderRight: '1px solid #ede9fe' }}>
+          <div className="flex items-center justify-between p-4 md:hidden border-b border-purple-100">
+            <span className="font-black text-slate-800 text-sm">Menu</span>
+            <button onClick={() => setIsSidebarOpen(false)} className="text-slate-400 p-1 bg-purple-50 rounded-lg"><X size={18} /></button>
+          </div>
+          <nav className="flex-1 overflow-y-auto py-3 px-2 space-y-0.5">
+            {kepsekNavItems.map(item => (
+              <button key={item.id} onClick={() => handleNavClick(item.id)}
+                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl font-semibold text-sm transition-all ${activeTab === item.id ? 'text-purple-800' : 'text-slate-500 hover:bg-purple-50 hover:text-slate-700'}`}
+                style={activeTab === item.id ? { background: 'linear-gradient(135deg,#ede9fe,#ddd6fe)' } : {}}>
+                <item.icon size={16} className={activeTab === item.id ? 'text-purple-700' : 'text-slate-400'} />
+                {item.label}
+              </button>
+            ))}
+          </nav>
+          <div className="p-2 space-y-0.5" style={{ borderTop: '1px solid #ede9fe' }}>
+            <button onClick={() => handleNavClick('settings')}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl font-semibold text-sm transition-all ${activeTab === 'settings' ? 'text-purple-800' : 'text-slate-500 hover:bg-purple-50 hover:text-slate-700'}`}
+              style={activeTab === 'settings' ? { background: 'linear-gradient(135deg,#ede9fe,#ddd6fe)' } : {}}>
+              <Settings size={16} className={activeTab === 'settings' ? 'text-purple-700' : 'text-slate-400'} /> Pengaturan
+            </button>
+            <button onClick={onLogout} className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl font-semibold text-sm text-red-400 hover:bg-red-50 hover:text-red-600 transition-all">
+              <LogOut size={16} /> Keluar
+            </button>
+          </div>
+        </aside>
+
+        {/* Tombol hamburger mobile (di atas konten, karena header kepsek tidak menaruhnya) */}
+        <button onClick={() => setIsSidebarOpen(true)} className="md:hidden fixed top-[13px] left-[124px] z-20 text-white/0 w-0 h-0"></button>
+
+        <main className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 md:pb-6" style={{ background: '#f0ebfa' }}>
+          {/* Tombol menu mobile di pojok konten */}
+          <button onClick={() => setIsSidebarOpen(true)} className="md:hidden mb-3 flex items-center gap-2 bg-white text-purple-700 font-bold text-xs px-3 py-2 rounded-xl shadow-sm border border-purple-100">
+            <Menu size={15} /> Menu Kepala Sekolah
+          </button>
+
+          {activeTab === 'dashboard' && (
+            <KepsekDashboard rosterArr={rosterArr} totalSiswa={totalSiswa} guruSudahAbsen={guruSudahAbsen}
+              guruBelumJurnalBulanIni={guruBelumJurnalBulanIni} catatanBelumSelesai={catatanBelumSelesai}
+              semuaJurnal={semuaJurnal} rataRataKinerja={rataRataKinerja} activeTahun={activeTahun}
+              activeSemester={activeSemester} setActiveTab={setActiveTab} profile={profile} loadingRoster={loadingRoster} />
+          )}
+          {activeTab === 'monitoring' && <KepsekMonitoring rosterArr={rosterArr} activeTahun={activeTahun} activeSemester={activeSemester} loadingRoster={loadingRoster} />}
+          {activeTab === 'absensi' && <KepsekAbsensi rosterArr={rosterArr} studentsById={studentsById} activeTahun={activeTahun} activeSemester={activeSemester} showToast={showToast} />}
+          {activeTab === 'jurnal' && <KepsekJurnal rosterArr={rosterArr} semuaJurnal={semuaJurnal} verifikasiList={verifikasiList} activeTahun={activeTahun} activeSemester={activeSemester} showToast={showToast} />}
+          {activeTab === 'perangkat' && <KepsekPerangkat rosterArr={rosterArr} verifikasiList={verifikasiList} activeTahun={activeTahun} activeSemester={activeSemester} showToast={showToast} />}
+          {activeTab === 'nilai' && <KepsekNilai rosterArr={rosterArr} studentsById={studentsById} activeTahun={activeTahun} activeSemester={activeSemester} showToast={showToast} />}
+          {activeTab === 'kinerja' && <KepsekKinerja rosterArr={rosterArr} evaluasiList={evaluasiList} activeTahun={activeTahun} activeSemester={activeSemester} showToast={showToast} />}
+          {activeTab === 'catatan' && <KepsekCatatan rosterArr={rosterArr} catatanList={catatanList} activeTahun={activeTahun} showToast={showToast} />}
+          {activeTab === 'laporan' && <KepsekLaporan rosterArr={rosterArr} evaluasiList={evaluasiList} catatanList={catatanList} settings={settings} profile={profile} activeTahun={activeTahun} activeSemester={activeSemester} showToast={showToast} />}
+          {activeTab === 'settings' && <KepsekSettings settings={settings} profile={profile} activeTahun={activeTahun} showToast={showToast} />}
+        </main>
+      </div>
+
+      {/* Bottom Navigation — Mobile */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-purple-100 px-1 z-30" style={{ boxShadow: '0 -4px 20px rgba(109,40,217,0.10)', paddingBottom: 'env(safe-area-inset-bottom,0px)' }}>
+        <div className="flex items-center justify-around py-1">
+          <button onClick={() => handleNavClick('dashboard')} className={`flex flex-col items-center gap-0.5 px-3 py-2 rounded-xl transition-all ${activeTab === 'dashboard' ? 'text-purple-700' : 'text-slate-400'}`}>
+            <Home size={20} strokeWidth={activeTab === 'dashboard' ? 2.5 : 1.8} />
+            <span className="text-[9px] font-black tracking-wide">BERANDA</span>
+          </button>
+          <button onClick={() => handleNavClick('monitoring')} className={`flex flex-col items-center gap-0.5 px-3 py-2 rounded-xl transition-all ${activeTab === 'monitoring' ? 'text-purple-700' : 'text-slate-400'}`}>
+            <GraduationCap size={20} strokeWidth={activeTab === 'monitoring' ? 2.5 : 1.8} />
+            <span className="text-[9px] font-black tracking-wide">GURU</span>
+          </button>
+          <div className="relative flex flex-col items-center" style={{ marginTop: '-22px' }}>
+            <button onClick={() => handleNavClick('catatan')} className="w-14 h-14 rounded-full flex items-center justify-center shadow-lg active:scale-95 transition-transform" style={{ background: 'linear-gradient(135deg,#2563eb,#4f46e5)', boxShadow: '0 4px 18px rgba(79,70,229,0.45)' }}>
+              <ClipboardList size={22} className="text-white" />
+            </button>
+          </div>
+          <button onClick={() => handleNavClick('laporan')} className={`flex flex-col items-center gap-0.5 px-3 py-2 rounded-xl transition-all ${activeTab === 'laporan' ? 'text-purple-700' : 'text-slate-400'}`}>
+            <BarChart3 size={20} strokeWidth={activeTab === 'laporan' ? 2.5 : 1.8} />
+            <span className="text-[9px] font-black tracking-wide">LAPORAN</span>
+          </button>
+          <button onClick={onLogout} className="flex flex-col items-center gap-0.5 px-3 py-2 rounded-xl text-slate-400">
+            <LogOut size={20} strokeWidth={1.8} />
+            <span className="text-[9px] font-black tracking-wide">KELUAR</span>
+          </button>
+        </div>
+      </nav>
+    </div>
+    </ErrorBoundary>
+  );
+}
+
+// ==========================================
+// 1) DASHBOARD KEPALA SEKOLAH
+// ==========================================
+const KepsekDashboard = ({ rosterArr, totalSiswa, guruSudahAbsen, guruBelumJurnalBulanIni, catatanBelumSelesai, semuaJurnal, rataRataKinerja, activeTahun, activeSemester, setActiveTab, profile, loadingRoster }) => {
+  const todayLong = new Date().toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  const totalGuru = rosterArr.length;
+  const totalKelas = rosterArr.filter(r => r.jenis === 'kelas').length;
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-5 animate-fade-in">
+      <div className="rounded-3xl p-5 text-white relative overflow-hidden" style={{ background: 'linear-gradient(135deg,#5b21b6,#4338ca)' }}>
+        <div className="absolute -right-8 -top-8 w-40 h-40 bg-white/10 rounded-full"></div>
+        <div className="absolute -right-2 bottom-0 w-24 h-24 bg-white/10 rounded-full"></div>
+        <p className="text-purple-200 text-xs font-bold uppercase tracking-widest mb-1">{todayLong}</p>
+        <h2 className="text-xl font-black mb-1">Selamat Datang, {profile?.nama || 'Kepala Sekolah'} 👋</h2>
+        <p className="text-purple-200 text-sm">Pantau seluruh kegiatan sekolah Tahun Ajaran <strong className="text-white">{activeTahun}</strong> · Semester <strong className="text-white">{activeSemester}</strong></p>
+        {loadingRoster && <p className="text-purple-200 text-xs mt-2 flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-yellow-300 animate-pulse"></span> Memuat data seluruh guru...</p>}
+      </div>
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <KepsekStatCard icon={GraduationCap} label="Total Guru" value={totalGuru} sub={`${totalKelas} Kelas + 3 Mapel`} color="purple" onClick={() => setActiveTab('monitoring')} />
+        <KepsekStatCard icon={Users} label="Total Siswa" value={totalSiswa} sub="Seluruh kelas" color="blue" onClick={() => setActiveTab('absensi')} />
+        <KepsekStatCard icon={CalendarCheck} label="Absen Hari Ini" value={`${guruSudahAbsen}/${totalKelas}`} sub="Guru kelas sudah absen" color={guruSudahAbsen === totalKelas ? 'green' : 'amber'} onClick={() => setActiveTab('absensi')} />
+        <KepsekStatCard icon={Star} label="Rata Kinerja" value={rataRataKinerja !== null ? rataRataKinerja : '-'} sub={rataRataKinerja !== null ? 'dari skala 100' : 'Belum ada penilaian'} color="amber" onClick={() => setActiveTab('kinerja')} />
+      </div>
+
+      <div className="grid md:grid-cols-2 gap-4">
+        <div className="bg-white rounded-2xl p-4 border border-purple-100 shadow-sm">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="font-black text-slate-700 text-sm flex items-center gap-2"><AlertCircle size={16} className="text-amber-500" /> Guru Belum Isi Jurnal Bulan Ini</h3>
+            <span className="text-xs font-bold text-slate-400">{guruBelumJurnalBulanIni.length} guru</span>
+          </div>
+          {guruBelumJurnalBulanIni.length === 0 ? (
+            <p className="text-xs text-slate-400 italic py-3 text-center">🎉 Semua guru sudah mengisi jurnal bulan ini.</p>
+          ) : (
+            <div className="space-y-1.5 max-h-48 overflow-y-auto">
+              {guruBelumJurnalBulanIni.map(r => (
+                <div key={r.dbId} className="flex items-center gap-2 px-3 py-2 bg-amber-50 rounded-xl">
+                  <div className="w-7 h-7 rounded-lg bg-amber-200 text-amber-700 flex items-center justify-center font-black text-xs shrink-0">{kepsekInitial(r.namaGuru)}</div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-bold text-slate-700 truncate">{r.namaGuru}</p>
+                    <p className="text-[10px] text-slate-400">{r.label}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-white rounded-2xl p-4 border border-purple-100 shadow-sm">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="font-black text-slate-700 text-sm flex items-center gap-2"><ClipboardList size={16} className="text-blue-500" /> Tindak Lanjut Belum Selesai</h3>
+            <span className="text-xs font-bold text-slate-400">{catatanBelumSelesai.length} catatan</span>
+          </div>
+          {catatanBelumSelesai.length === 0 ? (
+            <p className="text-xs text-slate-400 italic py-3 text-center">🎉 Tidak ada tindak lanjut tertunda.</p>
+          ) : (
+            <div className="space-y-1.5 max-h-48 overflow-y-auto">
+              {catatanBelumSelesai.slice(0, 6).map(c => (
+                <div key={c.id} className="flex items-center gap-2 px-3 py-2 bg-blue-50 rounded-xl">
+                  <span className={`w-2 h-2 rounded-full shrink-0 ${c.status === 'Proses' ? 'bg-amber-400' : 'bg-red-400'}`}></span>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-bold text-slate-700 truncate">{c.judul || '(Tanpa judul)'}</p>
+                    <p className="text-[10px] text-slate-400 truncate">{c.guruLabel || '-'} · {c.status || 'Baru'}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-white rounded-2xl p-4 border border-purple-100 shadow-sm">
+        <h3 className="font-black text-slate-700 text-sm flex items-center gap-2 mb-3"><BookOpen size={16} className="text-purple-500" /> Aktivitas Jurnal Terbaru</h3>
+        {semuaJurnal.length === 0 ? (
+          <p className="text-xs text-slate-400 italic py-3 text-center">Belum ada jurnal yang tercatat pada periode ini.</p>
+        ) : (
+          <div className="space-y-2 max-h-64 overflow-y-auto">
+            {semuaJurnal.slice(0, 8).map(j => (
+              <div key={j.id} className="flex items-start gap-3 px-3 py-2.5 rounded-xl hover:bg-purple-50 transition">
+                <div className="w-8 h-8 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center font-black text-xs shrink-0">{kepsekInitial(j.guruLabel)}</div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <p className="text-xs font-bold text-slate-700">{j.guruLabel}</p>
+                    <span className="text-[10px] text-slate-400">· {j.kelasLabel}</span>
+                    <span className="text-[10px] text-slate-400">· {kepsekBulanIndo(j.tanggal)}</span>
+                  </div>
+                  <p className="text-xs text-slate-500 truncate">{j.mapel ? `${j.mapel} — ` : ''}{j.materi || '-'}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        {[
+          { id: 'jurnal', icon: BookOpen, label: 'Cek Jurnal' },
+          { id: 'perangkat', icon: FolderOpen, label: 'Cek Perangkat' },
+          { id: 'nilai', icon: Award, label: 'Cek Nilai' },
+          { id: 'laporan', icon: BarChart3, label: 'Buat Laporan' },
+        ].map(a => (
+          <button key={a.id} onClick={() => setActiveTab(a.id)} className="bg-white border border-purple-100 rounded-2xl p-3 flex flex-col items-center gap-1.5 hover:shadow-md hover:-translate-y-0.5 transition-all">
+            <a.icon size={20} className="text-purple-600" />
+            <span className="text-[11px] font-bold text-slate-600 text-center">{a.label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// 2) MONITORING GURU
+// ==========================================
+const KepsekMonitoring = ({ rosterArr, activeTahun, activeSemester, loadingRoster }) => {
+  const [expanded, setExpanded] = React.useState(null);
+  const [filterJenis, setFilterJenis] = React.useState('semua');
+
+  const filtered = rosterArr.filter(r => filterJenis === 'semua' || r.jenis === filterJenis);
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-4 animate-fade-in">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div>
+          <h2 className="text-lg font-black text-slate-800">👨‍🏫 Monitoring Guru</h2>
+          <p className="text-xs text-slate-500">Tahun Ajaran {activeTahun} · Semester {activeSemester}</p>
+        </div>
+        <div className="flex gap-1.5 bg-white rounded-xl p-1 border border-purple-100">
+          {[['semua', 'Semua'], ['kelas', 'Guru Kelas'], ['mapel', 'Guru Mapel']].map(([v, l]) => (
+            <button key={v} onClick={() => setFilterJenis(v)} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${filterJenis === v ? 'bg-purple-700 text-white' : 'text-slate-500 hover:bg-purple-50'}`}>{l}</button>
+          ))}
+        </div>
+      </div>
+
+      {loadingRoster && <p className="text-xs text-slate-400 italic">Memuat data guru...</p>}
+
+      <div className="grid md:grid-cols-2 gap-3">
+        {filtered.map(r => {
+          const isOpen = expanded === r.dbId;
+          return (
+            <div key={r.dbId} className="bg-white rounded-2xl border border-purple-100 shadow-sm overflow-hidden">
+              <button onClick={() => setExpanded(isOpen ? null : r.dbId)} className="w-full flex items-center gap-3 p-4 text-left hover:bg-purple-50/50 transition">
+                <div className="w-11 h-11 rounded-xl overflow-hidden bg-purple-100 text-purple-700 flex items-center justify-center font-black shrink-0">
+                  {r.fotoGuru ? <img src={r.fotoGuru} className="w-full h-full object-cover" /> : kepsekInitial(r.namaGuru)}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="font-black text-slate-800 text-sm truncate">{r.namaGuru}</p>
+                  <p className="text-[11px] text-slate-400">{r.label}</p>
+                </div>
+                <div className="flex flex-col items-end gap-1 shrink-0">
+                  <KepsekBadge ok={r.sudahAbsenHariIni} />
+                  <span className="text-[10px] text-slate-400">{r.jumlahJurnalBulanIni} jurnal bln ini</span>
+                </div>
+                <ChevronDown size={16} className={`text-slate-400 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+              </button>
+              {isOpen && (
+                <div className="px-4 pb-4 pt-1 border-t border-purple-50 space-y-3">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="bg-slate-50 rounded-xl p-2.5 text-center">
+                      <p className="text-lg font-black text-slate-700">{r.jenis === 'kelas' ? r.students.length : '-'}</p>
+                      <p className="text-[9px] font-bold text-slate-400 uppercase">Siswa</p>
+                    </div>
+                    <div className="bg-slate-50 rounded-xl p-2.5 text-center">
+                      <p className="text-lg font-black text-slate-700">{r.jumlahTools}</p>
+                      <p className="text-[9px] font-bold text-slate-400 uppercase">Perangkat</p>
+                    </div>
+                    <div className="bg-slate-50 rounded-xl p-2.5 text-center">
+                      <p className="text-lg font-black text-slate-700">{r.kelengkapanNilai}%</p>
+                      <p className="text-[9px] font-bold text-slate-400 uppercase">Nilai Lengkap</p>
+                    </div>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-wide mb-1.5">Jurnal Terbaru</p>
+                    {r.jurnalTerbaru ? (
+                      <div className="bg-purple-50 rounded-xl p-2.5">
+                        <p className="text-xs font-bold text-slate-700">{kepsekBulanIndo(r.jurnalTerbaru.tanggal)} · {r.jurnalTerbaru.mapel || '-'}</p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">{r.jurnalTerbaru.materi || '-'}</p>
+                      </div>
+                    ) : <p className="text-xs text-slate-400 italic">Belum ada jurnal tercatat.</p>}
+                  </div>
+                  {r.namaSekolahGuru && <p className="text-[10px] text-slate-400">Nama sekolah pada akun ini: <strong>{r.namaSekolahGuru}</strong></p>}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// 3) ABSENSI SISWA (rekap seluruh kelas)
+// ==========================================
+const KepsekAbsensi = ({ rosterArr, studentsById, activeTahun, activeSemester, showToast }) => {
+  const kelasList = rosterArr.filter(r => r.jenis === 'kelas');
+  const [selKelas, setSelKelas] = React.useState('');
+  const active = kelasList.find(k => k.dbId === selKelas) || kelasList[0];
+
+  const rekapPerSiswa = React.useMemo(() => {
+    if (!active) return [];
+    const map = {};
+    active.attendance.forEach(a => {
+      if (!map[a.siswaId]) map[a.siswaId] = { Hadir: 0, Sakit: 0, Izin: 0, Alpha: 0 };
+      if (map[a.siswaId][a.status] !== undefined) map[a.siswaId][a.status]++;
+    });
+    return active.students.map(s => ({ ...s, rekap: map[s.id] || { Hadir: 0, Sakit: 0, Izin: 0, Alpha: 0 } }))
+      .sort((a, b) => (a.nama || '').localeCompare(b.nama || ''));
+  }, [active]);
+
+  const totalHariTercatat = active ? new Set(active.attendance.map(a => a.tanggal)).size : 0;
+
+  const handleExport = () => {
+    if (!active) return;
+    const data = rekapPerSiswa.map((s, i) => ({
+      No: i + 1, Nama: s.nama, NISN: s.nisn || '-', Hadir: s.rekap.Hadir, Sakit: s.rekap.Sakit, Izin: s.rekap.Izin, Alpha: s.rekap.Alpha,
+    }));
+    exportToExcel(data, `Rekap_Absensi_${active.kelasLabel}_${activeTahun.replace('/', '-')}`, showToast);
+  };
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-4 animate-fade-in">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div>
+          <h2 className="text-lg font-black text-slate-800">👥 Absensi Siswa</h2>
+          <p className="text-xs text-slate-500">Tahun Ajaran {activeTahun} · Semester {activeSemester} · {totalHariTercatat} hari tercatat</p>
+        </div>
+        <button onClick={handleExport} className="flex items-center gap-1.5 bg-green-600 text-white text-xs font-bold px-3 py-2 rounded-xl hover:bg-green-700 transition">
+          <Download size={14} /> Export Excel
+        </button>
+      </div>
+
+      <div className="flex gap-1.5 overflow-x-auto pb-1">
+        {kelasList.map(k => (
+          <button key={k.dbId} onClick={() => setSelKelas(k.dbId)} className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold transition ${(active && active.dbId === k.dbId) ? 'bg-purple-700 text-white' : 'bg-white text-slate-500 border border-purple-100 hover:bg-purple-50'}`}>
+            {k.kelasLabel}
+          </button>
+        ))}
+      </div>
+
+      {!active ? <p className="text-sm text-slate-400 italic">Memuat data kelas...</p> : (
+        <div className="bg-white rounded-2xl border border-purple-100 shadow-sm overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="bg-purple-50 text-purple-700">
+                  <th className="text-left font-black text-xs px-4 py-3">Nama Siswa</th>
+                  <th className="font-black text-xs px-2 py-3">Hadir</th>
+                  <th className="font-black text-xs px-2 py-3">Sakit</th>
+                  <th className="font-black text-xs px-2 py-3">Izin</th>
+                  <th className="font-black text-xs px-2 py-3">Alpha</th>
+                  <th className="font-black text-xs px-2 py-3">% Hadir</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rekapPerSiswa.length === 0 ? (
+                  <tr><td colSpan={6} className="text-center py-8 text-slate-400 text-xs italic">Belum ada data siswa/absensi untuk kelas ini.</td></tr>
+                ) : rekapPerSiswa.map((s, i) => {
+                  const total = s.rekap.Hadir + s.rekap.Sakit + s.rekap.Izin + s.rekap.Alpha;
+                  const pct = total ? Math.round((s.rekap.Hadir / total) * 100) : 0;
+                  return (
+                    <tr key={s.id} className={i % 2 ? 'bg-slate-50/50' : ''}>
+                      <td className="px-4 py-2.5 font-semibold text-slate-700">{s.nama}</td>
+                      <td className="text-center text-green-600 font-bold">{s.rekap.Hadir}</td>
+                      <td className="text-center text-amber-500 font-bold">{s.rekap.Sakit}</td>
+                      <td className="text-center text-blue-500 font-bold">{s.rekap.Izin}</td>
+                      <td className="text-center text-red-500 font-bold">{s.rekap.Alpha}</td>
+                      <td className="text-center">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${pct >= 90 ? 'bg-green-100 text-green-700' : pct >= 75 ? 'bg-amber-100 text-amber-700' : 'bg-red-100 text-red-600'}`}>{pct}%</span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ==========================================
+// 4) JURNAL PEMBELAJARAN (lintas guru + verifikasi)
+// ==========================================
+const KepsekJurnal = ({ rosterArr, semuaJurnal, verifikasiList, activeTahun, activeSemester, showToast }) => {
+  const [selGuru, setSelGuru] = React.useState('semua');
+  const [catatanInput, setCatatanInput] = React.useState({});
+
+  const verifMap = React.useMemo(() => Object.fromEntries(verifikasiList.map(v => [v.refId, v])), [verifikasiList]);
+
+  const list = selGuru === 'semua' ? semuaJurnal : semuaJurnal.filter(j => j.guruDbId === selGuru);
+
+  const handleVerifikasi = async (j) => {
+    const refId = `jurnal_${j.guruDbId}_${j.id}`;
+    try {
+      await setDoc(doc(db, 'users', KEPSEK_DB_ID, 'verifikasi', refId), {
+        refId, tipe: 'jurnal', guruDbId: j.guruDbId, guruLabel: j.guruLabel, itemId: j.id,
+        tanggalItem: j.tanggal || '', catatan: catatanInput[refId] || '', status: 'Diverifikasi',
+        tanggalVerifikasi: getTodayDate(), tahun: activeTahun,
+      }, { merge: true });
+      showToast('Jurnal ditandai sudah diverifikasi');
+    } catch (err) { showToast('Gagal menyimpan verifikasi', 'error'); }
+  };
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-4 animate-fade-in">
+      <div>
+        <h2 className="text-lg font-black text-slate-800">📔 Jurnal Pembelajaran</h2>
+        <p className="text-xs text-slate-500">Tahun Ajaran {activeTahun} · Semester {activeSemester} · {list.length} entri</p>
+      </div>
+
+      <select value={selGuru} onChange={e => setSelGuru(e.target.value)} className="w-full md:w-64 border border-purple-200 rounded-xl px-3 py-2 text-sm font-semibold text-slate-600 outline-none focus:border-purple-500">
+        <option value="semua">Semua Guru</option>
+        {rosterArr.map(r => <option key={r.dbId} value={r.dbId}>{r.namaGuru} — {r.label}</option>)}
+      </select>
+
+      <div className="space-y-2.5">
+        {list.length === 0 && <p className="text-sm text-slate-400 italic text-center py-8">Belum ada jurnal pada periode ini.</p>}
+        {list.map(j => {
+          const refId = `jurnal_${j.guruDbId}_${j.id}`;
+          const verif = verifMap[refId];
+          return (
+            <div key={refId} className="bg-white rounded-2xl border border-purple-100 shadow-sm p-4">
+              <div className="flex items-start justify-between gap-3 flex-wrap mb-2">
+                <div>
+                  <p className="font-black text-slate-800 text-sm">{j.guruLabel} <span className="text-slate-400 font-semibold">· {j.kelasLabel}</span></p>
+                  <p className="text-[11px] text-slate-400">{kepsekBulanIndo(j.tanggal)} {j.mapel ? `· ${j.mapel}` : ''}</p>
+                </div>
+                {verif ? (
+                  <span className="flex items-center gap-1 text-[10px] font-bold text-green-600 bg-green-50 px-2.5 py-1 rounded-full"><CheckCircle2 size={12} /> Diverifikasi {kepsekBulanIndo(verif.tanggalVerifikasi)}</span>
+                ) : (
+                  <span className="flex items-center gap-1 text-[10px] font-bold text-slate-400 bg-slate-50 px-2.5 py-1 rounded-full"><AlertCircle size={12} /> Belum diverifikasi</span>
+                )}
+              </div>
+              {j.tujuanPembelajaran && <p className="text-xs text-slate-600 mb-1"><strong>Tujuan:</strong> {j.tujuanPembelajaran}</p>}
+              {j.materi && <p className="text-xs text-slate-600 mb-1"><strong>Materi:</strong> {j.materi}</p>}
+              {j.kegiatan && <p className="text-xs text-slate-500 mb-1"><strong>Kegiatan:</strong> {j.kegiatan}</p>}
+              {j.catatan && <p className="text-xs text-slate-500 italic">Catatan guru: {j.catatan}</p>}
+
+              {!verif && (
+                <div className="mt-3 pt-3 border-t border-purple-50 flex items-center gap-2 flex-wrap">
+                  <input type="text" placeholder="Catatan verifikasi (opsional)..." value={catatanInput[refId] || ''} onChange={e => setCatatanInput(prev => ({ ...prev, [refId]: e.target.value }))} className="flex-1 min-w-[160px] border border-slate-200 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-purple-400" />
+                  <button onClick={() => handleVerifikasi(j)} className="flex items-center gap-1 bg-purple-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg hover:bg-purple-800 transition"><ClipboardCheck size={13} /> Verifikasi</button>
+                </div>
+              )}
+              {verif && verif.catatan && <p className="mt-2 text-[11px] text-green-700 bg-green-50 rounded-lg px-2.5 py-1.5"><strong>Catatan Kepala Sekolah:</strong> {verif.catatan}</p>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// 5) PERANGKAT PEMBELAJARAN (lintas guru + verifikasi)
+// ==========================================
+const KepsekPerangkat = ({ rosterArr, verifikasiList, activeTahun, activeSemester, showToast }) => {
+  const [selGuru, setSelGuru] = React.useState('semua');
+  const semuaTools = React.useMemo(() => rosterArr.flatMap(r => r.tools.map(t => ({ ...t, guruLabel: r.namaGuru, guruDbId: r.dbId, kelasLabel: r.kelasLabel }))), [rosterArr]);
+  const list = selGuru === 'semua' ? semuaTools : semuaTools.filter(t => t.guruDbId === selGuru);
+  const verifMap = React.useMemo(() => Object.fromEntries(verifikasiList.map(v => [v.refId, v])), [verifikasiList]);
+
+  const handleVerifikasi = async (t) => {
+    const refId = `tools_${t.guruDbId}_${t.id}`;
+    try {
+      await setDoc(doc(db, 'users', KEPSEK_DB_ID, 'verifikasi', refId), {
+        refId, tipe: 'perangkat', guruDbId: t.guruDbId, guruLabel: t.guruLabel, itemId: t.id,
+        namaItem: t.nama || '', status: 'Diverifikasi', tanggalVerifikasi: getTodayDate(), tahun: activeTahun,
+      }, { merge: true });
+      showToast('Perangkat ditandai sudah diverifikasi');
+    } catch (err) { showToast('Gagal menyimpan verifikasi', 'error'); }
+  };
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-4 animate-fade-in">
+      <div>
+        <h2 className="text-lg font-black text-slate-800">📚 Perangkat Pembelajaran</h2>
+        <p className="text-xs text-slate-500">Tahun Ajaran {activeTahun} · Semester {activeSemester} · {list.length} berkas</p>
+      </div>
+
+      <select value={selGuru} onChange={e => setSelGuru(e.target.value)} className="w-full md:w-64 border border-purple-200 rounded-xl px-3 py-2 text-sm font-semibold text-slate-600 outline-none focus:border-purple-500">
+        <option value="semua">Semua Guru</option>
+        {rosterArr.map(r => <option key={r.dbId} value={r.dbId}>{r.namaGuru} — {r.label}</option>)}
+      </select>
+
+      <div className="grid md:grid-cols-2 gap-3">
+        {list.length === 0 && <p className="text-sm text-slate-400 italic text-center py-8 md:col-span-2">Belum ada perangkat pembelajaran yang diunggah pada periode ini.</p>}
+        {list.map(t => {
+          const refId = `tools_${t.guruDbId}_${t.id}`;
+          const verif = verifMap[refId];
+          return (
+            <div key={refId} className="bg-white rounded-2xl border border-purple-100 shadow-sm p-4">
+              <div className="flex items-start justify-between gap-2 mb-1.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-indigo-100 text-indigo-600 flex items-center justify-center shrink-0"><Folder size={15} /></div>
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-800 text-sm truncate">{t.nama || '(Tanpa nama)'}</p>
+                    <p className="text-[10px] text-slate-400 truncate">{t.jenis || '-'} · {t.guruLabel} · {t.kelasLabel}{t.mapel ? ` · ${t.mapel}` : ''}</p>
+                  </div>
+                </div>
+                {verif ? <CheckCircle2 size={16} className="text-green-500 shrink-0" /> : <AlertCircle size={16} className="text-slate-300 shrink-0" />}
+              </div>
+              <div className="flex items-center gap-2 mt-2">
+                {t.link && <a href={t.link} target="_blank" rel="noreferrer" className="flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:underline"><ExternalLink size={12} /> Buka Berkas</a>}
+                {!verif && <button onClick={() => handleVerifikasi(t)} className="ml-auto flex items-center gap-1 bg-purple-50 text-purple-700 text-[11px] font-bold px-2.5 py-1 rounded-lg hover:bg-purple-100 transition"><ClipboardCheck size={12} /> Verifikasi</button>}
+                {verif && <span className="ml-auto text-[10px] font-bold text-green-600">Diverifikasi {kepsekBulanIndo(verif.tanggalVerifikasi)}</span>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// 6) REKAP NILAI SUMATIF
+// ==========================================
+const KepsekNilai = ({ rosterArr, studentsById, activeTahun, activeSemester, showToast }) => {
+  const kelasList = rosterArr.filter(r => r.jenis === 'kelas');
+  const [selKelas, setSelKelas] = React.useState('');
+  const active = kelasList.find(k => k.dbId === selKelas) || kelasList[0];
+
+  const mapelTersedia = active ? [...new Set(active.grades.map(g => g.mapel).filter(Boolean))].sort() : [];
+  const [selMapel, setSelMapel] = React.useState('');
+  const mapelAktif = mapelTersedia.includes(selMapel) ? selMapel : mapelTersedia[0];
+
+  // Ambil pengaturan nilai (jumlah sumatif & bobot) milik Guru untuk mapel yang sedang dilihat,
+  // supaya jumlah kolom S1..Sn dan cara hitung Nilai Akhir SAMA PERSIS dengan yang dipakai Guru.
+  const [nilaiSettings, setNilaiSettings] = React.useState({ jumlahS: 4, bobotS: 70, bobotSAS: 30 });
+  React.useEffect(() => {
+    if (!active || !mapelAktif) return;
+    const key = mapelAktif.replace(/\s/g, '_');
+    const unsub = subscribeSemDoc(active.dbId, `nilaiSettings_${key}`, activeSemester, d => setNilaiSettings(nsFromDoc(d)));
+    return () => unsub();
+  }, [active && active.dbId, mapelAktif, activeSemester]);
+
+  const { jumlahS, bobotS, bobotSAS } = nilaiSettings;
+  const sNums = Array.from({ length: jumlahS }, (_, i) => i + 1);
+
+  const hitungNilaiAkhir = React.useCallback((g) => hitungNilaiAkhirNS(g, nilaiSettings), [nilaiSettings]);
+
+  // Gabungkan SEMUA siswa di kelas (bukan hanya yang sudah punya nilai), supaya kelihatan juga
+  // siswa mana yang belum dinilai sama sekali oleh Guru.
+  const rekap = React.useMemo(() => {
+    if (!active || !mapelAktif) return [];
+    const gradesById = Object.fromEntries(active.grades.filter(g => g.mapel === mapelAktif).map(g => [g.siswaId, g]));
+    return active.students.map(s => {
+      const g = gradesById[s.id] || {};
+      return { siswaId: s.id, nama: s.nama, nilai: g, nilaiAkhir: hitungNilaiAkhir(g) };
+    }).sort((a, b) => (a.nama || '').localeCompare(b.nama || ''));
+  }, [active, mapelAktif, hitungNilaiAkhir]);
+
+  const sudahDinilai = rekap.filter(r => r.nilaiAkhir !== null);
+  const rataKelas = sudahDinilai.length
+    ? Math.round((sudahDinilai.reduce((s, r) => s + r.nilaiAkhir, 0) / sudahDinilai.length) * 10) / 10
+    : null;
+
+  const handleExport = () => {
+    if (!rekap.length) return showToast('Tidak ada data nilai untuk diexport', 'error');
+    const data = rekap.map((r, i) => {
+      const row = { No: i + 1, Nama: r.nama };
+      sNums.forEach(n => { row[`S${n}`] = (r.nilai[`s${n}`] !== undefined && r.nilai[`s${n}`] !== '') ? r.nilai[`s${n}`] : ''; });
+      row['SAS'] = r.nilai.sas || '';
+      row['Nilai Akhir'] = r.nilaiAkhir ?? '';
+      return row;
+    });
+    exportToExcel(data, `Rekap_Nilai_${active.kelasLabel}_${mapelAktif}_${activeTahun.replace('/', '-')}`, showToast);
+  };
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-4 animate-fade-in">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div>
+          <h2 className="text-lg font-black text-slate-800">📊 Rekap Nilai Sumatif</h2>
+          <p className="text-xs text-slate-500">Tahun Ajaran {activeTahun} · Semester {activeSemester}{mapelAktif ? ` · Bobot Sumatif ${bobotS}% : SAS ${bobotSAS}%` : ''}</p>
+        </div>
+        <button onClick={handleExport} className="flex items-center gap-1.5 bg-green-600 text-white text-xs font-bold px-3 py-2 rounded-xl hover:bg-green-700 transition"><Download size={14} /> Export Excel</button>
+      </div>
+
+      <div className="flex gap-1.5 overflow-x-auto pb-1">
+        {kelasList.map(k => (
+          <button key={k.dbId} onClick={() => { setSelKelas(k.dbId); setSelMapel(''); }} className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold transition ${(active && active.dbId === k.dbId) ? 'bg-purple-700 text-white' : 'bg-white text-slate-500 border border-purple-100 hover:bg-purple-50'}`}>{k.kelasLabel}</button>
+        ))}
+      </div>
+
+      {mapelTersedia.length > 0 && (
+        <select value={mapelAktif || ''} onChange={e => setSelMapel(e.target.value)} className="w-full md:w-64 border border-purple-200 rounded-xl px-3 py-2 text-sm font-semibold text-slate-600 outline-none focus:border-purple-500">
+          {mapelTersedia.map(m => <option key={m} value={m}>{m}</option>)}
+        </select>
+      )}
+
+      {mapelAktif && (
+        <div className="flex flex-wrap gap-2">
+          <div className="bg-purple-50 rounded-xl px-4 py-2.5 inline-flex items-center gap-2">
+            <Award size={16} className="text-purple-600" /><span className="text-sm font-black text-purple-800">Rata-rata Kelas: {rataKelas ?? '-'}</span>
+          </div>
+          <div className="bg-slate-50 rounded-xl px-4 py-2.5 inline-flex items-center gap-2 text-slate-600">
+            <CheckCircle2 size={16} className="text-green-500" /><span className="text-sm font-bold">{sudahDinilai.length} dari {rekap.length} siswa sudah dinilai</span>
+          </div>
+        </div>
+      )}
+
+      <div className="bg-white rounded-2xl border border-purple-100 shadow-sm overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead><tr className="bg-purple-50 text-purple-700">
+              <th className="text-left font-black text-xs px-4 py-3 sticky left-0 bg-purple-50">Nama Siswa</th>
+              {sNums.map(n => <th key={n} className="font-black text-xs px-2 py-3 whitespace-nowrap">S{n}</th>)}
+              <th className="font-black text-xs px-2 py-3 whitespace-nowrap">SAS</th>
+              <th className="font-black text-xs px-3 py-3 whitespace-nowrap">Nilai Akhir</th>
+            </tr></thead>
+            <tbody>
+              {!mapelAktif || rekap.length === 0 ? (
+                <tr><td colSpan={sNums.length + 3} className="text-center py-8 text-slate-400 text-xs italic">Belum ada nilai tercatat untuk mata pelajaran ini.</td></tr>
+              ) : rekap.map((r, i) => (
+                <tr key={r.siswaId} className={i % 2 ? 'bg-slate-50/50' : ''}>
+                  <td className="px-4 py-2.5 font-semibold text-slate-700 whitespace-nowrap sticky left-0" style={{ background: i % 2 ? '#f8fafc' : '#fff' }}>{r.nama}</td>
+                  {sNums.map(n => {
+                    const v = r.nilai[`s${n}`];
+                    const has = v !== undefined && v !== '';
+                    return <td key={n} className={`text-center px-2 py-2.5 ${has ? 'text-slate-700 font-semibold' : 'text-slate-300'}`}>{has ? v : '-'}</td>;
+                  })}
+                  <td className={`text-center px-2 py-2.5 ${r.nilai.sas ? 'text-slate-700 font-semibold' : 'text-slate-300'}`}>{r.nilai.sas || '-'}</td>
+                  <td className="text-center px-3 py-2.5">
+                    {r.nilaiAkhir !== null ? (
+                      <span className={`inline-block px-2.5 py-1 rounded-full text-xs font-black ${r.nilaiAkhir >= 75 ? 'bg-green-100 text-green-700' : r.nilaiAkhir >= 60 ? 'bg-amber-100 text-amber-700' : 'bg-red-100 text-red-600'}`}>{r.nilaiAkhir}</span>
+                    ) : <span className="text-slate-300 text-xs font-bold">Belum ada</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// 7) PENILAIAN KINERJA GURU
+// ==========================================
+const KEPSEK_KINERJA_ASPEK = [
+  { key: 'pedagogik', label: 'Kompetensi Pedagogik' },
+  { key: 'profesional', label: 'Kompetensi Profesional' },
+  { key: 'kepribadian', label: 'Kompetensi Kepribadian' },
+  { key: 'sosial', label: 'Kompetensi Sosial' },
+  { key: 'kedisiplinan', label: 'Kedisiplinan & Administrasi' },
+];
+
+const KepsekKinerja = ({ rosterArr, evaluasiList, activeTahun, activeSemester, showToast }) => {
+  const emptyForm = { guruDbId: '', pedagogik: 80, profesional: 80, kepribadian: 80, sosial: 80, kedisiplinan: 80, catatan: '' };
+  const [form, setForm] = React.useState(emptyForm);
+  const [showModal, setShowModal] = React.useState(false);
+  const [editingId, setEditingId] = React.useState(null);
+
+  const listPeriode = evaluasiList.filter(e => e.tahun === activeTahun && e.semester === activeSemester)
+    .sort((a, b) => (b.tanggal || '').localeCompare(a.tanggal || ''));
+
+  const hitungNilaiAkhir = (f) => Math.round(KEPSEK_KINERJA_ASPEK.reduce((s, a) => s + (Number(f[a.key]) || 0), 0) / KEPSEK_KINERJA_ASPEK.length);
+
+  const handleOpenNew = () => { setForm(emptyForm); setEditingId(null); setShowModal(true); };
+  const handleEdit = (e) => { setForm({ guruDbId: e.guruDbId, pedagogik: e.pedagogik, profesional: e.profesional, kepribadian: e.kepribadian, sosial: e.sosial, kedisiplinan: e.kedisiplinan, catatan: e.catatan || '' }); setEditingId(e.id); setShowModal(true); };
+  const handleClose = () => { setShowModal(false); setEditingId(null); setForm(emptyForm); };
+
+  const handleSubmit = async (ev) => {
+    ev.preventDefault();
+    if (!form.guruDbId) return showToast('Pilih guru terlebih dahulu', 'error');
+    const guru = rosterArr.find(r => r.dbId === form.guruDbId);
+    const nilaiAkhir = hitungNilaiAkhir(form);
+    const payload = { ...form, guruLabel: guru ? guru.namaGuru : '-', guruKelas: guru ? guru.label : '-', nilaiAkhir, tahun: activeTahun, semester: activeSemester, tanggal: getTodayDate() };
+    try {
+      if (editingId) {
+        await updateDoc(doc(db, 'users', KEPSEK_DB_ID, 'evaluasiKinerja', editingId), payload);
+        showToast('Penilaian kinerja diperbarui');
+      } else {
+        await setDoc(doc(db, 'users', KEPSEK_DB_ID, 'evaluasiKinerja', generateId()), payload);
+        showToast('Penilaian kinerja tersimpan');
+      }
+      handleClose();
+    } catch (err) { showToast('Gagal menyimpan penilaian', 'error'); }
+  };
+
+  const handleDelete = async (id) => {
+    try { await deleteDoc(doc(db, 'users', KEPSEK_DB_ID, 'evaluasiKinerja', id)); showToast('Penilaian dihapus'); }
+    catch (err) { showToast('Gagal menghapus', 'error'); }
+  };
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-4 animate-fade-in">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div>
+          <h2 className="text-lg font-black text-slate-800">⭐ Penilaian Kinerja Guru</h2>
+          <p className="text-xs text-slate-500">Tahun Ajaran {activeTahun} · Semester {activeSemester}</p>
+        </div>
+        <button onClick={handleOpenNew} className="flex items-center gap-1.5 bg-purple-700 text-white text-xs font-bold px-3.5 py-2.5 rounded-xl hover:bg-purple-800 transition"><Plus size={15} /> Nilai Guru</button>
+      </div>
+
+      <div className="grid md:grid-cols-2 gap-3">
+        {listPeriode.length === 0 && <p className="text-sm text-slate-400 italic text-center py-8 md:col-span-2">Belum ada penilaian kinerja pada semester ini.</p>}
+        {listPeriode.map(e => (
+          <div key={e.id} className="bg-white rounded-2xl border border-purple-100 shadow-sm p-4">
+            <div className="flex items-start justify-between gap-2 mb-2">
+              <div>
+                <p className="font-black text-slate-800 text-sm">{e.guruLabel}</p>
+                <p className="text-[11px] text-slate-400">{e.guruKelas} · {kepsekBulanIndo(e.tanggal)}</p>
+              </div>
+              <div className="text-center shrink-0">
+                <p className="text-2xl font-black text-purple-700 leading-none">{e.nilaiAkhir}</p>
+                <p className="text-[9px] font-bold text-slate-400">NILAI AKHIR</p>
+              </div>
+            </div>
+            <div className="grid grid-cols-5 gap-1 mb-2">
+              {KEPSEK_KINERJA_ASPEK.map(a => (
+                <div key={a.key} className="text-center bg-slate-50 rounded-lg py-1.5">
+                  <p className="text-xs font-black text-slate-700">{e[a.key]}</p>
+                  <p className="text-[7px] font-bold text-slate-400 uppercase leading-tight">{a.label.split(' ')[a.label.split(' ').length - 1]}</p>
+                </div>
+              ))}
+            </div>
+            {e.catatan && <p className="text-[11px] text-slate-500 italic mb-2">"{e.catatan}"</p>}
+            <div className="flex items-center gap-2 pt-2 border-t border-purple-50">
+              <button onClick={() => handleEdit(e)} className="flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:bg-blue-50 px-2 py-1 rounded-lg"><Edit2 size={12} /> Edit</button>
+              <button onClick={() => handleDelete(e.id)} className="flex items-center gap-1 text-[11px] font-bold text-red-500 hover:bg-red-50 px-2 py-1 rounded-lg"><Trash2 size={12} /> Hapus</button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <Modal isOpen={showModal} onClose={handleClose} title={editingId ? 'Ubah Penilaian Kinerja' : 'Penilaian Kinerja Guru'}>
+        <form onSubmit={handleSubmit} className="space-y-3.5">
+          <div>
+            <label className="text-xs font-bold text-slate-500 block mb-1">Pilih Guru</label>
+            <select value={form.guruDbId} onChange={e => setForm({ ...form, guruDbId: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400" required>
+              <option value="">-- Pilih Guru --</option>
+              {rosterArr.map(r => <option key={r.dbId} value={r.dbId}>{r.namaGuru} — {r.label}</option>)}
+            </select>
+          </div>
+          {KEPSEK_KINERJA_ASPEK.map(a => (
+            <div key={a.key}>
+              <label className="text-xs font-bold text-slate-500 flex justify-between mb-1"><span>{a.label}</span><span className="text-purple-700">{form[a.key]}</span></label>
+              <input type="range" min="0" max="100" value={form[a.key]} onChange={e => setForm({ ...form, [a.key]: Number(e.target.value) })} className="w-full accent-purple-600" />
+            </div>
+          ))}
+          <div className="bg-purple-50 rounded-xl px-3 py-2.5 flex items-center justify-between">
+            <span className="text-xs font-bold text-purple-700">Nilai Akhir (rata-rata)</span>
+            <span className="text-xl font-black text-purple-800">{hitungNilaiAkhir(form)}</span>
+          </div>
+          <div>
+            <label className="text-xs font-bold text-slate-500 block mb-1">Catatan Pembinaan (opsional)</label>
+            <textarea value={form.catatan} onChange={e => setForm({ ...form, catatan: e.target.value })} rows={3} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400" placeholder="Masukan atau arahan untuk guru..."></textarea>
+          </div>
+          <button type="submit" className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition flex items-center justify-center gap-2"><Save size={16} /> Simpan Penilaian</button>
+        </form>
+      </Modal>
+    </div>
+  );
+};
+
+// ==========================================
+// 8) CATATAN & TINDAK LANJUT
+// ==========================================
+const KepsekCatatan = ({ rosterArr, catatanList, activeTahun, showToast }) => {
+  const emptyForm = { guruDbId: '', judul: '', deskripsi: '', status: 'Baru', tenggat: '' };
+  const [form, setForm] = React.useState(emptyForm);
+  const [showModal, setShowModal] = React.useState(false);
+  const [editingId, setEditingId] = React.useState(null);
+  const [filterStatus, setFilterStatus] = React.useState('semua');
+
+  const list = catatanList.filter(c => filterStatus === 'semua' || c.status === filterStatus)
+    .sort((a, b) => (b.tanggalDibuat || '').localeCompare(a.tanggalDibuat || ''));
+
+  const handleOpenNew = () => { setForm(emptyForm); setEditingId(null); setShowModal(true); };
+  const handleEdit = (c) => { setForm({ guruDbId: c.guruDbId || '', judul: c.judul || '', deskripsi: c.deskripsi || '', status: c.status || 'Baru', tenggat: c.tenggat || '' }); setEditingId(c.id); setShowModal(true); };
+  const handleClose = () => { setShowModal(false); setEditingId(null); setForm(emptyForm); };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!form.judul) return showToast('Judul catatan wajib diisi', 'error');
+    const guru = rosterArr.find(r => r.dbId === form.guruDbId);
+    const payload = { ...form, guruLabel: guru ? guru.namaGuru : 'Umum / Sekolah', tahun: activeTahun };
+    try {
+      if (editingId) {
+        await updateDoc(doc(db, 'users', KEPSEK_DB_ID, 'catatanTindakLanjut', editingId), payload);
+        showToast('Catatan diperbarui');
+      } else {
+        await setDoc(doc(db, 'users', KEPSEK_DB_ID, 'catatanTindakLanjut', generateId()), { ...payload, tanggalDibuat: getTodayDate() });
+        showToast('Catatan ditambahkan');
+      }
+      handleClose();
+    } catch (err) { showToast('Gagal menyimpan catatan', 'error'); }
+  };
+
+  const handleDelete = async (id) => {
+    try { await deleteDoc(doc(db, 'users', KEPSEK_DB_ID, 'catatanTindakLanjut', id)); showToast('Catatan dihapus'); }
+    catch (err) { showToast('Gagal menghapus', 'error'); }
+  };
+
+  const quickStatus = async (c, status) => {
+    try { await updateDoc(doc(db, 'users', KEPSEK_DB_ID, 'catatanTindakLanjut', c.id), { status }); showToast(`Status diubah menjadi "${status}"`); }
+    catch (err) { showToast('Gagal mengubah status', 'error'); }
+  };
+
+  const STATUS_COLOR = { Baru: 'bg-red-100 text-red-600', Proses: 'bg-amber-100 text-amber-700', Selesai: 'bg-green-100 text-green-700' };
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-4 animate-fade-in">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div>
+          <h2 className="text-lg font-black text-slate-800">📝 Catatan & Tindak Lanjut</h2>
+          <p className="text-xs text-slate-500">Pembinaan dan tindak lanjut hasil monitoring</p>
+        </div>
+        <button onClick={handleOpenNew} className="flex items-center gap-1.5 bg-purple-700 text-white text-xs font-bold px-3.5 py-2.5 rounded-xl hover:bg-purple-800 transition"><Plus size={15} /> Catatan Baru</button>
+      </div>
+
+      <div className="flex gap-1.5 bg-white rounded-xl p-1 border border-purple-100 w-fit">
+        {[['semua', 'Semua'], ['Baru', 'Baru'], ['Proses', 'Proses'], ['Selesai', 'Selesai']].map(([v, l]) => (
+          <button key={v} onClick={() => setFilterStatus(v)} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${filterStatus === v ? 'bg-purple-700 text-white' : 'text-slate-500 hover:bg-purple-50'}`}>{l}</button>
+        ))}
+      </div>
+
+      <div className="space-y-2.5">
+        {list.length === 0 && <p className="text-sm text-slate-400 italic text-center py-8">Belum ada catatan tindak lanjut.</p>}
+        {list.map(c => (
+          <div key={c.id} className="bg-white rounded-2xl border border-purple-100 shadow-sm p-4">
+            <div className="flex items-start justify-between gap-2 mb-1.5">
+              <div>
+                <p className="font-black text-slate-800 text-sm">{c.judul}</p>
+                <p className="text-[11px] text-slate-400">{c.guruLabel || 'Umum / Sekolah'} · Dibuat {kepsekBulanIndo(c.tanggalDibuat)}{c.tenggat ? ` · Tenggat ${kepsekBulanIndo(c.tenggat)}` : ''}</p>
+              </div>
+              <span className={`shrink-0 px-2.5 py-1 rounded-full text-[10px] font-bold ${STATUS_COLOR[c.status] || STATUS_COLOR.Baru}`}>{c.status || 'Baru'}</span>
+            </div>
+            {c.deskripsi && <p className="text-xs text-slate-500 mb-2">{c.deskripsi}</p>}
+            <div className="flex items-center gap-2 flex-wrap pt-2 border-t border-purple-50">
+              {['Baru', 'Proses', 'Selesai'].filter(s => s !== c.status).map(s => (
+                <button key={s} onClick={() => quickStatus(c, s)} className="text-[10px] font-bold text-slate-500 bg-slate-50 hover:bg-slate-100 px-2 py-1 rounded-lg">→ {s}</button>
+              ))}
+              <button onClick={() => handleEdit(c)} className="ml-auto flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:bg-blue-50 px-2 py-1 rounded-lg"><Edit2 size={12} /> Edit</button>
+              <button onClick={() => handleDelete(c.id)} className="flex items-center gap-1 text-[11px] font-bold text-red-500 hover:bg-red-50 px-2 py-1 rounded-lg"><Trash2 size={12} /> Hapus</button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <Modal isOpen={showModal} onClose={handleClose} title={editingId ? 'Ubah Catatan' : 'Catatan Tindak Lanjut Baru'}>
+        <form onSubmit={handleSubmit} className="space-y-3.5">
+          <div>
+            <label className="text-xs font-bold text-slate-500 block mb-1">Terkait Guru (opsional)</label>
+            <select value={form.guruDbId} onChange={e => setForm({ ...form, guruDbId: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400">
+              <option value="">Umum / Sekolah</option>
+              {rosterArr.map(r => <option key={r.dbId} value={r.dbId}>{r.namaGuru} — {r.label}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="text-xs font-bold text-slate-500 block mb-1">Judul</label>
+            <input type="text" value={form.judul} onChange={e => setForm({ ...form, judul: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400" required />
+          </div>
+          <div>
+            <label className="text-xs font-bold text-slate-500 block mb-1">Deskripsi / Rencana Tindak Lanjut</label>
+            <textarea value={form.deskripsi} onChange={e => setForm({ ...form, deskripsi: e.target.value })} rows={3} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400"></textarea>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-xs font-bold text-slate-500 block mb-1">Status</label>
+              <select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400">
+                <option value="Baru">Baru</option><option value="Proses">Proses</option><option value="Selesai">Selesai</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-xs font-bold text-slate-500 block mb-1">Tenggat (opsional)</label>
+              <input type="date" value={form.tenggat} onChange={e => setForm({ ...form, tenggat: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400" />
+            </div>
+          </div>
+          <button type="submit" className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition flex items-center justify-center gap-2"><Save size={16} /> Simpan Catatan</button>
+        </form>
+      </Modal>
+    </div>
+  );
+};
+
+// ==========================================
+// 9) LAPORAN
+// ==========================================
+const KepsekLaporan = ({ rosterArr, evaluasiList, catatanList, settings, profile, activeTahun, activeSemester, showToast }) => {
+  const handleExportRekapGuru = () => {
+    const data = rosterArr.map((r, i) => ({
+      No: i + 1, Guru: r.namaGuru, Jabatan: r.label, 'Jumlah Siswa': r.jenis === 'kelas' ? r.students.length : '-',
+      'Absen Hari Ini': r.sudahAbsenHariIni ? 'Sudah' : 'Belum', 'Jurnal Bulan Ini': r.jumlahJurnalBulanIni,
+      'Jumlah Perangkat': r.jumlahTools, 'Kelengkapan Nilai (%)': r.kelengkapanNilai,
+    }));
+    exportToExcel(data, `Laporan_Monitoring_Guru_${activeTahun.replace('/', '-')}`, showToast);
+  };
+
+  const handleExportKinerja = () => {
+    const data = evaluasiList.filter(e => e.tahun === activeTahun).map((e, i) => ({
+      No: i + 1, Guru: e.guruLabel, Jabatan: e.guruKelas, Semester: e.semester, Tanggal: e.tanggal,
+      Pedagogik: e.pedagogik, Profesional: e.profesional, Kepribadian: e.kepribadian, Sosial: e.sosial,
+      Kedisiplinan: e.kedisiplinan, 'Nilai Akhir': e.nilaiAkhir, Catatan: e.catatan || '-',
+    }));
+    exportToExcel(data, `Laporan_Kinerja_Guru_${activeTahun.replace('/', '-')}`, showToast);
+  };
+
+  const handleExportCatatan = () => {
+    const data = catatanList.filter(c => c.tahun === activeTahun).map((c, i) => ({
+      No: i + 1, Judul: c.judul, Guru: c.guruLabel || 'Umum', Status: c.status, 'Tanggal Dibuat': c.tanggalDibuat,
+      Tenggat: c.tenggat || '-', Deskripsi: c.deskripsi || '-',
+    }));
+    exportToExcel(data, `Laporan_Tindak_Lanjut_${activeTahun.replace('/', '-')}`, showToast);
+  };
+
+  const handleExportSiswa = () => {
+    const data = rosterArr.filter(r => r.jenis === 'kelas').flatMap(r =>
+      r.students.map((s, i) => ({ Kelas: r.kelasLabel, Nama: s.nama, NISN: s.nisn || '-', NIS: s.nis || '-', 'Jenis Kelamin': s.jk || '-' }))
+    );
+    exportToExcel(data, `Laporan_Data_Siswa_${activeTahun.replace('/', '-')}`, showToast);
+  };
+
+  const handlePrintRingkasan = async () => {
+    try {
+      const JsPDF = await loadJsPDF();
+      const pdf = new JsPDF({ unit: 'mm', format: 'a4' });
+      const totalSiswaKelas = rosterArr.filter(r => r.jenis === 'kelas').reduce((s, r) => s + r.students.length, 0);
+      let y = 18;
+      pdf.setFont('helvetica', 'bold'); pdf.setFontSize(13);
+      pdf.text(settings.namaSekolah || 'SEKOLAH DASAR', 105, y, { align: 'center' }); y += 6;
+      pdf.setFontSize(11); pdf.text('LAPORAN RINGKASAN MONITORING KEPALA SEKOLAH', 105, y, { align: 'center' }); y += 5;
+      pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9);
+      pdf.text(`Tahun Ajaran ${activeTahun} · Semester ${activeSemester}`, 105, y, { align: 'center' }); y += 10;
+
+      pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10); pdf.text('Ringkasan Umum', 14, y); y += 6;
+      pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9);
+      const ringkasan = [
+        `Jumlah Guru: ${rosterArr.length} (6 Guru Kelas, 3 Guru Mapel)`,
+        `Jumlah Siswa: ${totalSiswaKelas}`,
+        `Guru sudah mengisi absensi hari ini: ${rosterArr.filter(r => r.jenis === 'kelas' && r.sudahAbsenHariIni).length} dari ${rosterArr.filter(r => r.jenis === 'kelas').length}`,
+        `Guru belum mengisi jurnal bulan ini: ${rosterArr.filter(r => r.jumlahJurnalBulanIni === 0).length}`,
+        `Catatan tindak lanjut belum selesai: ${catatanList.filter(c => c.status !== 'Selesai').length}`,
+      ];
+      ringkasan.forEach(line => { pdf.text(`•  ${line}`, 16, y); y += 6; });
+      y += 4;
+
+      pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10); pdf.text('Rekap per Guru', 14, y); y += 6;
+      pdf.setFontSize(8);
+      pdf.text('Guru', 16, y); pdf.text('Siswa', 95, y); pdf.text('Absen', 115, y); pdf.text('Jurnal', 140, y); pdf.text('Nilai(%)', 165, y);
+      y += 4; pdf.line(14, y, 196, y); y += 4;
+      pdf.setFont('helvetica', 'normal');
+      rosterArr.forEach(r => {
+        if (y > 275) { pdf.addPage(); y = 18; }
+        pdf.text(String(r.namaGuru).slice(0, 32), 16, y);
+        pdf.text(r.jenis === 'kelas' ? String(r.students.length) : '-', 95, y);
+        pdf.text(r.sudahAbsenHariIni ? 'Ya' : 'Tidak', 115, y);
+        pdf.text(String(r.jumlahJurnalBulanIni), 140, y);
+        pdf.text(`${r.kelengkapanNilai}%`, 165, y);
+        y += 5.5;
+      });
+
+      y += 8;
+      if (y > 260) { pdf.addPage(); y = 18; }
+      const tglTTD = new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+      pdf.setFontSize(9);
+      pdf.text(`${settings.kotaTandatangan || '.....................'}, ${tglTTD}`, 140, y); y += 5;
+      pdf.text('Kepala Sekolah,', 140, y); y += 20;
+      pdf.setFont('helvetica', 'bold'); pdf.text(profile?.nama || '(...........................)', 140, y); y += 5;
+      pdf.setFont('helvetica', 'normal'); pdf.text(`NIP. ${profile?.nip || '-'}`, 140, y);
+
+      pdf.save(`Laporan_Ringkasan_Kepsek_${activeTahun.replace('/', '-')}.pdf`);
+      showToast('Laporan PDF berhasil diunduh!');
+    } catch (err) { console.error(err); showToast('Gagal membuat laporan PDF', 'error'); }
+  };
+
+  const LAPORAN_ITEMS = [
+    { title: 'Laporan Monitoring Guru', desc: 'Rekap kelengkapan absensi, jurnal, perangkat & nilai tiap guru (Excel)', icon: GraduationCap, action: handleExportRekapGuru },
+    { title: 'Laporan Penilaian Kinerja', desc: 'Seluruh hasil penilaian kinerja guru tahun ajaran ini (Excel)', icon: Star, action: handleExportKinerja },
+    { title: 'Laporan Catatan & Tindak Lanjut', desc: 'Rekap catatan pembinaan beserta status tindak lanjutnya (Excel)', icon: ClipboardList, action: handleExportCatatan },
+    { title: 'Data Siswa Seluruh Kelas', desc: 'Daftar seluruh siswa dari kelas 1 sampai 6 (Excel)', icon: Users, action: handleExportSiswa },
+    { title: 'Ringkasan Monitoring (PDF)', desc: 'Laporan ringkas siap cetak & tanda tangan untuk arsip sekolah', icon: FileText, action: handlePrintRingkasan },
+  ];
+
+  return (
+    <div className="max-w-5xl mx-auto space-y-4 animate-fade-in">
+      <div>
+        <h2 className="text-lg font-black text-slate-800">📋 Laporan</h2>
+        <p className="text-xs text-slate-500">Tahun Ajaran {activeTahun} · Semester {activeSemester}</p>
+      </div>
+      <div className="grid md:grid-cols-2 gap-3">
+        {LAPORAN_ITEMS.map((item, i) => (
+          <button key={i} onClick={item.action} className="text-left bg-white rounded-2xl border border-purple-100 shadow-sm p-4 flex items-start gap-3 hover:shadow-md hover:-translate-y-0.5 transition-all">
+            <div className="w-10 h-10 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0"><item.icon size={19} /></div>
+            <div className="flex-1 min-w-0">
+              <p className="font-black text-slate-800 text-sm">{item.title}</p>
+              <p className="text-[11px] text-slate-500 mt-0.5">{item.desc}</p>
+            </div>
+            <Download size={16} className="text-slate-300 shrink-0 mt-1" />
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// ==========================================
+// 10) PENGATURAN KEPALA SEKOLAH
+// ==========================================
+const KepsekSettings = ({ settings: initialSettings, profile: initialProfile, activeTahun, showToast }) => {
+  const [settingsForm, setSettingsForm] = React.useState(initialSettings);
+  const [profileForm, setProfileForm] = React.useState(initialProfile);
+  const [pwForm, setPwForm] = React.useState({ lama: '', baru: '', konfirmasi: '' });
+  const [showPw, setShowPw] = React.useState(false);
+
+  React.useEffect(() => setSettingsForm(initialSettings), [initialSettings]);
+  React.useEffect(() => setProfileForm(initialProfile), [initialProfile]);
+
+  const handleUploadLogo = (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => setSettingsForm(prev => ({ ...prev, logoUrl: ev.target.result }));
+    reader.readAsDataURL(file);
+  };
+  const handleUploadFoto = (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => setProfileForm(prev => ({ ...prev, foto: ev.target.result }));
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveSekolah = async () => {
+    try {
+      await setDoc(doc(db, 'users', KEPSEK_DB_ID, 'data', 'settings'), { logoUrl: settingsForm.logoUrl || '', namaSekolah: settingsForm.namaSekolah || '', kotaTandatangan: settingsForm.kotaTandatangan || '' }, { merge: true });
+      showToast('Pengaturan sekolah tersimpan');
+    } catch (err) { showToast('Gagal menyimpan pengaturan', 'error'); }
+  };
+
+  const handleSaveProfile = async () => {
+    try {
+      const profileDocId = `profile_${activeTahun.replace('/', '_')}`;
+      await setDoc(doc(db, 'users', KEPSEK_DB_ID, 'data', profileDocId), { nama: profileForm.nama || '', nip: profileForm.nip || '', foto: profileForm.foto || '' }, { merge: true });
+      showToast('Profil Kepala Sekolah tersimpan');
+    } catch (err) { showToast('Gagal menyimpan profil', 'error'); }
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    const currentPass = settingsForm.password || KEPSEK_DEFAULT_PASSWORD;
+    if (pwForm.lama !== currentPass) return showToast('Password lama salah', 'error');
+    if (!pwForm.baru || pwForm.baru.length < 4) return showToast('Password baru minimal 4 karakter', 'error');
+    if (pwForm.baru !== pwForm.konfirmasi) return showToast('Konfirmasi password tidak cocok', 'error');
+    try {
+      await setDoc(doc(db, 'users', KEPSEK_DB_ID, 'data', 'settings'), { password: pwForm.baru }, { merge: true });
+      setPwForm({ lama: '', baru: '', konfirmasi: '' });
+      showToast('Password berhasil diubah');
+    } catch (err) { showToast('Gagal mengubah password', 'error'); }
+  };
+
+  return (
+    <div className="max-w-3xl mx-auto space-y-4 animate-fade-in">
+      <div>
+        <h2 className="text-lg font-black text-slate-800">⚙️ Pengaturan</h2>
+        <p className="text-xs text-slate-500">Profil, identitas sekolah, dan keamanan akun Kepala Sekolah</p>
+      </div>
+
+      <div className="bg-white rounded-2xl border border-purple-100 shadow-sm p-4 space-y-3.5">
+        <h3 className="font-black text-slate-700 text-sm flex items-center gap-2"><User size={16} className="text-purple-600" /> Profil Kepala Sekolah</h3>
+        <div className="flex items-center gap-3">
+          <div className="w-16 h-16 rounded-2xl overflow-hidden bg-purple-100 flex items-center justify-center shrink-0 border-2 border-purple-200">
+            {profileForm?.foto ? <img src={profileForm.foto} className="w-full h-full object-cover" /> : <User size={26} className="text-purple-400" />}
+          </div>
+          <label className="flex items-center gap-1.5 bg-purple-50 text-purple-700 text-xs font-bold px-3 py-2 rounded-xl cursor-pointer hover:bg-purple-100 transition">
+            <Upload size={13} /> Unggah Foto
+            <input type="file" accept="image/*" className="hidden" onChange={handleUploadFoto} />
+          </label>
+        </div>
+        <div>
+          <label className="text-xs font-bold text-slate-500 block mb-1">Nama Lengkap</label>
+          <input type="text" value={profileForm?.nama || ''} onChange={e => setProfileForm({ ...profileForm, nama: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400" placeholder="Nama Kepala Sekolah" />
+        </div>
+        <div>
+          <label className="text-xs font-bold text-slate-500 block mb-1">NIP</label>
+          <input type="text" value={profileForm?.nip || ''} onChange={e => setProfileForm({ ...profileForm, nip: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400" placeholder="Nomor Induk Pegawai" />
+        </div>
+        <button onClick={handleSaveProfile} className="w-full bg-purple-700 text-white font-bold py-2.5 rounded-xl hover:bg-purple-800 transition flex items-center justify-center gap-2"><Save size={15} /> Simpan Profil</button>
+      </div>
+
+      <div className="bg-white rounded-2xl border border-purple-100 shadow-sm p-4 space-y-3.5">
+        <h3 className="font-black text-slate-700 text-sm flex items-center gap-2"><ImageIcon size={16} className="text-purple-600" /> Identitas Sekolah</h3>
+        <div className="flex items-center gap-3">
+          <div className="w-16 h-16 rounded-2xl overflow-hidden bg-slate-100 flex items-center justify-center shrink-0 border-2 border-slate-200">
+            {settingsForm?.logoUrl ? <img src={settingsForm.logoUrl} className="w-full h-full object-contain p-1.5" /> : <ImageIcon size={24} className="text-slate-300" />}
+          </div>
+          <label className="flex items-center gap-1.5 bg-slate-50 text-slate-600 text-xs font-bold px-3 py-2 rounded-xl cursor-pointer hover:bg-slate-100 transition">
+            <Upload size={13} /> Unggah Logo
+            <input type="file" accept="image/*" className="hidden" onChange={handleUploadLogo} />
+          </label>
+        </div>
+        <div>
+          <label className="text-xs font-bold text-slate-500 block mb-1">Nama Sekolah</label>
+          <input type="text" value={settingsForm?.namaSekolah || ''} onChange={e => setSettingsForm({ ...settingsForm, namaSekolah: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400" />
+        </div>
+        <div>
+          <label className="text-xs font-bold text-slate-500 block mb-1">Kota untuk Tanda Tangan Laporan</label>
+          <input type="text" value={settingsForm?.kotaTandatangan || ''} onChange={e => setSettingsForm({ ...settingsForm, kotaTandatangan: e.target.value })} className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-purple-400" placeholder="Contoh: Jakarta" />
+        </div>
+        <button onClick={handleSaveSekolah} className="w-full bg-purple-700 text-white font-bold py-2.5 rounded-xl hover:bg-purple-800 transition flex items-center justify-center gap-2"><Save size={15} /> Simpan Identitas Sekolah</button>
+      </div>
+
+      <div className="bg-white rounded-2xl border border-purple-100 shadow-sm p-4 space-y-3.5">
+        <h3 className="font-black text-slate-700 text-sm flex items-center gap-2"><Lock size={16} className="text-purple-600" /> Ubah Password Masuk</h3>
+        <form onSubmit={handleChangePassword} className="space-y-3">
+          <div className="relative">
+            <input type={showPw ? 'text' : 'password'} value={pwForm.lama} onChange={e => setPwForm({ ...pwForm, lama: e.target.value })} placeholder="Password lama" className="w-full border border-slate-200 rounded-xl px-3 py-2.5 pr-10 text-sm outline-none focus:border-purple-400" required />
+          </div>
+          <div className="relative">
+            <input type={showPw ? 'text' : 'password'} value={pwForm.baru} onChange={e => setPwForm({ ...pwForm, baru: e.target.value })} placeholder="Password baru" className="w-full border border-slate-200 rounded-xl px-3 py-2.5 pr-10 text-sm outline-none focus:border-purple-400" required />
+          </div>
+          <div className="relative">
+            <input type={showPw ? 'text' : 'password'} value={pwForm.konfirmasi} onChange={e => setPwForm({ ...pwForm, konfirmasi: e.target.value })} placeholder="Konfirmasi password baru" className="w-full border border-slate-200 rounded-xl px-3 py-2.5 pr-10 text-sm outline-none focus:border-purple-400" required />
+            <button type="button" onClick={() => setShowPw(!showPw)} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400">{showPw ? <EyeOff size={16} /> : <Eye size={16} />}</button>
+          </div>
+          <button type="submit" className="w-full bg-slate-800 text-white font-bold py-2.5 rounded-xl hover:bg-slate-900 transition flex items-center justify-center gap-2"><Shield size={15} /> Ubah Password</button>
+        </form>
+      </div>
+    </div>
+  );
+};
