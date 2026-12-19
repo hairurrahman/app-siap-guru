@@ -2081,6 +2081,66 @@ const LiveClock = () => {
 };
 
 // ==========================================
+// ADMIN: Cetak Rapor & Buku Induk per kelas (memakai tampilan yang sama dengan menu guru)
+// ==========================================
+const AdminCetakPanel = ({ showToast, settings, aktif }) => {
+  const [kelas, setKelas] = useState(KELAS_OPTIONS[0]);
+  const [tahun, setTahun] = useState((aktif && aktif.tahun) || TAHUN_OPTIONS[0]);
+  const [semester, setSemester] = useState((aktif && aktif.semester) || 'Ganjil');
+  const awalRef = React.useRef(!!(aktif && aktif.tahun));
+  useEffect(() => { if (aktif && aktif.tahun && !awalRef.current) { awalRef.current = true; setTahun(aktif.tahun); setSemester(aktif.semester || 'Ganjil'); } }, [aktif]);
+  const [students, setStudents] = useState([]);
+  const [gradesAll, setGradesAll] = useState([]);
+  const [attAll, setAttAll] = useState([]);
+  const [profileBase, setProfileBase] = useState({});
+  const [kepsek, setKepsek] = useState({});
+  const [guruAdm, setGuruAdm] = useState({});
+  const dbId = dbIdOf(kelas);
+  const tahunKey = tahun.replace('/', '_');
+
+  useEffect(() => {
+    setStudents([]); setGradesAll([]); setAttAll([]);
+    const col = (nm, setter) => onSnapshot(query(collection(db, 'users', dbId, nm), where('tahun', '==', tahun)),
+      snap => setter(snap.docs.map(d => ({ id: d.id, ...d.data() }))), () => {});
+    const unsubs = [
+      col('students', setStudents), col('grades', setGradesAll), col('attendance', setAttAll),
+      onSnapshot(doc(db, 'users', dbId, 'data', `profile_${tahunKey}`), snap => setProfileBase(snap.exists() ? snap.data() : {}), () => {}),
+      onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `kepsek_${tahunKey}`), snap => setKepsek(snap.exists() ? snap.data() : {}), () => {}),
+      onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `guru_${tahunKey}`), snap => setGuruAdm(snap.exists() ? snap.data() : {}), () => {}),
+    ];
+    return () => unsubs.forEach(u => u());
+  }, [dbId, tahun]);
+
+  const profile = mergeGuruAdmin(mergeKepsekGuru(profileBase, kepsek), guruAdm[dbId], semester);
+  const classStudents = students.filter(s => s.tahun === tahun).sort((a, b) => a.nama.localeCompare(b.nama));
+  const ctx = { dbId, loggedInKelas: kelas, activeTahun: tahun, activeSemester: semester };
+  const selCls = "bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-sm font-bold outline-none";
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-4 space-y-3">
+        <h3 className="font-black text-slate-800">Cetak Rapor &amp; Buku Induk</h3>
+        <p className="text-[11px] text-slate-500">Pilih kelas, tahun ajaran, dan semester. Tampilan dan hasil cetak sama dengan menu Rapor dan Buku Induk milik guru kelas.</p>
+        <div className="flex flex-wrap gap-3">
+          <div><label className="block text-xs font-bold text-slate-500 mb-1">Kelas</label>
+            <select value={kelas} onChange={e => setKelas(e.target.value)} className={selCls}>{KELAS_OPTIONS.map(k => <option key={k} value={k}>{k}</option>)}</select></div>
+          <div><label className="block text-xs font-bold text-slate-500 mb-1">Tahun Ajaran</label>
+            <select value={tahun} onChange={e => setTahun(e.target.value)} className={selCls}>{[...new Set([tahun, ...TAHUN_OPTIONS])].map(t => <option key={t} value={t}>{t}</option>)}</select></div>
+          <div><label className="block text-xs font-bold text-slate-500 mb-1">Semester</label>
+            <select value={semester} onChange={e => setSemester(e.target.value)} className={selCls}><option value="Ganjil">Ganjil</option><option value="Genap">Genap</option></select></div>
+        </div>
+      </div>
+      <BukuIndukSection key={`${dbId}|${tahun}|${semester}`}
+        students={classStudents}
+        grades={gradesAll.filter(g => g.semester === semester)}
+        attendance={attAll.filter(a => a.semester === semester)}
+        gradesTahun={gradesAll} attendanceTahun={attAll}
+        ctx={ctx} showToast={showToast} profile={profile} settings={settings} />
+    </div>
+  );
+};
+
+// ==========================================
 // PORTAL ADMIN (masuk: klik logo di layar login 5x, lalu password admin)
 // Tidak ada pengaturan kelas/rombel — daftar kelas tetap Kelas 1–6.
 // ==========================================
@@ -2238,6 +2298,7 @@ const AdminPortal = ({ onLogout }) => {
     { id: 'sekolah', label: '🏫 Identitas Sekolah' },
     { id: 'kepsek', label: '👤 Kepala Sekolah' },
     { id: 'guru', label: '👩‍🏫 Guru' },
+    { id: 'cetak', label: '🖨 Cetak Rapor & Buku Induk' },
     { id: 'akun', label: '🔒 Akun Admin' },
   ];
   const logoBox = (field, label, hint) => (
@@ -2405,6 +2466,8 @@ const AdminPortal = ({ onLogout }) => {
               <button onClick={simpanGuru} className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition">Simpan Data Guru {tahun}</button>
             </div>
           )}
+
+          {tab === 'cetak' && <AdminCetakPanel showToast={showToast} settings={sekolahForm} aktif={aktif} />}
 
           {tab === 'akun' && (
             <form onSubmit={gantiPassword} className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-3">
@@ -5922,11 +5985,15 @@ const generateDeskripsiKokurikuler = (namaSiswa, tema, dplTerpilih, penilaian) =
 // ==========================================
 // KOKURIKULER SECTION
 // ==========================================
+// Pilihan subdimensi yang sedang dinilai (diingat selama aplikasi terbuka)
+const KOKU_PILIHAN_CACHE = {};
+
 const KokurikulerSection = ({ students, ctx, showToast }) => {
   const [subTab, setSubTab] = useState('nilai'); // 'tema' | 'nilai'
   const [temaList, setTemaList] = useState([]);
   const [nilaiKoku, setNilaiKoku] = useState([]);
   const [selectedTema, setSelectedTema] = useState('');
+  const [pilihSD, setPilihSD] = useState([]); // subdimensi yang dipilih untuk dinilai (key: dimensi||subdimensi)
 
   // Form tema
   const [showTemaModal, setShowTemaModal] = useState(false);
@@ -5940,7 +6007,6 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
     const unsub1 = onSnapshot(doc(db,'users',ctx.dbId,'data','kokurikuler_tema'), snap => {
       const list = snap.exists() ? (snap.data().list||[]) : [];
       setTemaList(list);
-      if (list.length && !selectedTema) setSelectedTema(list[0].id);
     });
     const unsub2 = onSnapshot(doc(db,'users',ctx.dbId,'data','kokurikuler_nilai'), snap => {
       setNilaiKoku(snap.exists() ? (snap.data().list||[]) : []);
@@ -5993,7 +6059,7 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
       showToast('Tema diperbarui');
     } else {
       const newId = 'tema_'+generateId();
-      await saveTemaList([...temaList, {id:newId, nama:temaNama.trim(), dpl:dplValid}]);
+      await saveTemaList([...temaList, {id:newId, nama:temaNama.trim(), dpl:dplValid, tahun:ctx.activeTahun, semester:ctx.activeSemester}]);
       setSelectedTema(newId);
       showToast('Tema ditambahkan');
     }
@@ -6002,7 +6068,7 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
 
   const handleDeleteTema = async (id) => {
     await saveTemaList(temaList.filter(t=>t.id!==id));
-    if (selectedTema===id) setSelectedTema(temaList.find(t=>t.id!==id)?.id||'');
+    if (selectedTema===id) setSelectedTema(temaTampil.find(t=>t.id!==id)?.id||'');
     showToast('Tema dihapus');
   };
 
@@ -6024,10 +6090,46 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
     }
   };
 
-  const tema = temaList.find(t=>t.id===selectedTema);
+  // Terapkan satu nilai ke semua siswa (menimpa). Satu penulisan saja agar hemat.
+  const terapkanSemua = async (kolom, nilai) => {
+    const val = nilai === '__kosong' ? '' : nilai;
+    const akanTimpa = students.some(s => {
+      const rec = nilaiKoku.find(n => n.siswaId === s.id && n.temaId === selectedTema);
+      return kolom.some(({dimensi, sd}) => { const cur = (rec && rec.penilaian && rec.penilaian[`${dimensi}||${sd}`]) || ''; return cur && cur !== val; });
+    });
+    if (akanTimpa && !window.confirm('Sebagian nilai sudah terisi dan akan ditimpa. Lanjutkan?')) return;
+    const list = [...nilaiKoku];
+    students.forEach(s => {
+      const idx = list.findIndex(n => n.siswaId === s.id && n.temaId === selectedTema);
+      const pen = { ...(idx >= 0 ? (list[idx].penilaian || {}) : {}) };
+      kolom.forEach(({dimensi, sd}) => { const k = `${dimensi}||${sd}`; if (val) pen[k] = val; else delete pen[k]; });
+      if (idx >= 0) list[idx] = { ...list[idx], penilaian: pen };
+      else if (val) list.push({ siswaId: s.id, temaId: selectedTema, kelas: ctx.loggedInKelas, tahun: ctx.activeTahun, semester: ctx.activeSemester, penilaian: pen });
+    });
+    await saveNilaiList(list);
+    showToast(val ? `${val} diterapkan ke ${students.length} siswa` : 'Nilai dikosongkan untuk semua siswa');
+  };
+
+  // Tema hanya tampil pada tahun ajaran & semester tempat tema dibuat/dipakai
+  const temaTampil = temaList.filter(t => {
+    if (t.tahun) return t.tahun === ctx.activeTahun && t.semester === ctx.activeSemester;
+    const dipakaiDiSini = nilaiKoku.some(n => n.temaId === t.id && n.tahun === ctx.activeTahun && n.semester === ctx.activeSemester);
+    const dipakaiDiLain = nilaiKoku.some(n => n.temaId === t.id);
+    return dipakaiDiSini || !dipakaiDiLain;
+  });
+  React.useEffect(() => {
+    if (!temaTampil.some(t => t.id === selectedTema)) setSelectedTema(temaTampil[0] ? temaTampil[0].id : '');
+  }, [temaList, nilaiKoku, ctx.activeTahun, ctx.activeSemester, selectedTema]);
+  const cacheKey = `${ctx.dbId}|${selectedTema}|${ctx.activeTahun}|${ctx.activeSemester}`;
+  React.useEffect(() => { setPilihSD(KOKU_PILIHAN_CACHE[cacheKey] || []); }, [cacheKey]);
+  const ubahPilih = (arr) => { setPilihSD(arr); KOKU_PILIHAN_CACHE[cacheKey] = arr; };
+
+  const tema = temaTampil.find(t=>t.id===selectedTema);
   const dplTerpilih = tema?.dpl || [];
   // Flatten: semua subdimensi kolom
   const allColumns = dplTerpilih.flatMap(d => d.subDimensi.map(sd => ({dimensi:d.dimensi, sd})));
+  const kolomTampil = allColumns.filter(c => pilihSD.includes(`${c.dimensi}||${c.sd}`));
+  const grupTampil = dplTerpilih.map(d => ({ dimensi: d.dimensi, subs: d.subDimensi.filter(sd => pilihSD.includes(`${d.dimensi}||${sd}`)) })).filter(g => g.subs.length);
 
   return (
     <div className="space-y-4">
@@ -6095,13 +6197,13 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
         <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
           <div className="px-5 py-3 border-b border-slate-100">
             <h3 className="font-black text-slate-800 text-sm">Daftar Tema Kokurikuler</h3>
-            <p className="text-xs text-slate-400 mt-0.5">Tiap tema dapat memiliki beberapa Dimensi Profil Lulusan</p>
+            <p className="text-xs text-slate-400 mt-0.5">Tema dibuat per tahun ajaran &amp; semester. Tema semester lain tidak ditampilkan.</p>
           </div>
           <div className="p-4 space-y-3">
-            {!temaList.length && (
-              <div className="py-10 text-center text-slate-400 text-sm">Belum ada tema. Klik <b>"+ Tema Baru"</b> untuk menambahkan.</div>
+            {!temaTampil.length && (
+              <div className="py-10 text-center text-slate-400 text-sm">Belum ada tema untuk {ctx.activeTahun} · {ctx.activeSemester}. Klik <b>"+ Tema Baru"</b> untuk menambahkan.</div>
             )}
-            {temaList.map((t,idx) => (
+            {temaTampil.map((t,idx) => (
               <div key={t.id} className="border border-slate-200 rounded-xl p-4 hover:border-purple-200 hover:bg-purple-50/30 transition">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex-1">
@@ -6137,11 +6239,11 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
           {/* Pilih tema */}
           <div className="flex items-center gap-3 flex-wrap">
             <label className="text-xs font-bold text-slate-600">Tema:</label>
-            {temaList.length === 0 ? (
+            {temaTampil.length === 0 ? (
               <span className="text-xs text-slate-400 italic">Belum ada tema — buat dulu di "Pengaturan Tema"</span>
             ) : (
               <div className="flex flex-wrap gap-1.5">
-                {temaList.map(t => (
+                {temaTampil.map(t => (
                   <button key={t.id} onClick={()=>setSelectedTema(t.id)}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${selectedTema===t.id
                       ? 'bg-purple-700 text-white border-purple-700'
@@ -6155,40 +6257,87 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
 
           {tema && allColumns.length > 0 && (
             <>
-              {/* Info DPL aktif */}
-              <div className="bg-purple-50 border border-purple-100 rounded-xl px-4 py-2.5 flex flex-wrap gap-2 items-center">
-                <span className="text-xs font-black text-purple-700">DPL:</span>
-                {dplTerpilih.map(d => (
-                  <span key={d.dimensi} className="text-[10px] font-bold text-purple-600 bg-white border border-purple-200 px-2 py-0.5 rounded-lg">
-                    {d.dimensi} ({d.subDimensi.length} subdimensi)
-                  </span>
-                ))}
+              {/* Pilih dimensi & subdimensi yang dinilai */}
+              <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-black text-slate-700">Pilih Dimensi &amp; Subdimensi yang dinilai</p>
+                    <p className="text-[11px] text-slate-400">Kolom nilai muncul setelah subdimensi dipilih.</p>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <button onClick={() => ubahPilih(allColumns.map(c => `${c.dimensi}||${c.sd}`))} className="px-2.5 py-1 rounded-lg bg-purple-50 text-purple-700 text-[11px] font-bold hover:bg-purple-100">Pilih semua</button>
+                    <button onClick={() => ubahPilih([])} className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-500 text-[11px] font-bold hover:bg-slate-200">Kosongkan pilihan</button>
+                  </div>
+                </div>
+                {dplTerpilih.map(d => {
+                  const keys = d.subDimensi.map(sd => `${d.dimensi}||${sd}`);
+                  const semua = keys.every(k => pilihSD.includes(k));
+                  return (
+                    <div key={d.dimensi} className="rounded-xl border border-slate-200 p-2.5">
+                      <label className="flex items-center gap-2 text-xs font-black text-slate-800 cursor-pointer mb-2">
+                        <input type="checkbox" checked={semua} onChange={() => ubahPilih(semua ? pilihSD.filter(k => !keys.includes(k)) : [...new Set([...pilihSD, ...keys])])} className="w-4 h-4 accent-purple-600" />
+                        {d.dimensi}
+                      </label>
+                      <div className="flex flex-wrap gap-1.5 ml-6">
+                        {d.subDimensi.map(sd => {
+                          const k = `${d.dimensi}||${sd}`; const on = pilihSD.includes(k);
+                          return (
+                            <button key={k} onClick={() => ubahPilih(on ? pilihSD.filter(x => x !== k) : [...pilihSD, k])}
+                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition ${on ? 'bg-purple-600 text-white border-purple-600' : 'bg-white text-slate-600 border-slate-300 hover:border-purple-400'}`}>{sd}</button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
 
-              {/* Tabel nilai */}
+              {kolomTampil.length === 0 ? (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-700 font-medium">Pilih subdimensi di atas untuk menampilkan kolom nilai.</div>
+              ) : (
               <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left">
                     <thead>
-                      {/* Baris 1: header dimensi (grouped) */}
                       <tr className="bg-slate-900 text-slate-100 text-xs">
                         <th rowSpan={2} className="p-2.5 font-bold border-r border-slate-700 text-center sticky left-0 bg-slate-900 z-10" style={{width:36}}>No</th>
                         <th rowSpan={2} className="p-2.5 font-bold border-r border-slate-700 sticky left-9 bg-slate-900 z-10" style={{width:130}}>Nama Siswa</th>
-                        {dplTerpilih.map(d => (
-                          <th key={d.dimensi} colSpan={d.subDimensi.length}
+                        {grupTampil.map(g => (
+                          <th key={g.dimensi} colSpan={g.subs.length}
                             className="p-2 font-black text-center border-r border-slate-700 bg-purple-900 uppercase tracking-wide text-[10px]">
-                            {d.dimensi}
+                            {g.dimensi}
                           </th>
                         ))}
                         <th rowSpan={2} className="p-2.5 font-bold text-center bg-slate-700 text-[10px]" style={{width:'40%',minWidth:220}}>Deskripsi Otomatis</th>
                       </tr>
-                      {/* Baris 2: header subdimensi */}
                       <tr className="bg-slate-800 text-slate-200 text-[10px]">
-                        {allColumns.map(({dimensi,sd}) => (
+                        {kolomTampil.map(({dimensi,sd}) => (
                           <th key={`${dimensi}||${sd}`} className="p-2 font-bold text-center border-r border-slate-700 leading-tight" style={{width:88}}>
                             {sd}
                           </th>
                         ))}
+                      </tr>
+                      {/* Pintasan: terapkan nilai ke semua siswa (menimpa) */}
+                      <tr className="bg-purple-50 border-b border-purple-100">
+                        <th colSpan={2} className="p-2 text-right text-[10px] font-black text-purple-700 sticky left-0 bg-purple-50 z-10">Terapkan nilai ke semua siswa &gt;&gt;</th>
+                        {kolomTampil.map(({dimensi,sd}) => (
+                          <th key={`bulk-${dimensi}||${sd}`} className="p-1.5 border-r border-purple-100">
+                            <select value="" onChange={e => { if (e.target.value) terapkanSemua([{dimensi, sd}], e.target.value); }}
+                              className="w-full text-center rounded-lg px-1 py-1 text-[10px] font-bold outline-none border border-purple-200 bg-white text-slate-600 cursor-pointer">
+                              <option value="">Pilih nilai</option>
+                              {NILAI_OPTS.map(o => <option key={o} value={o}>{o}</option>)}
+                              <option value="__kosong">Kosongkan</option>
+                            </select>
+                          </th>
+                        ))}
+                        <th className="p-1.5">
+                          <select value="" onChange={e => { if (e.target.value) terapkanSemua(kolomTampil, e.target.value); }}
+                            className="w-full rounded-lg px-2 py-1 text-[10px] font-bold outline-none border border-purple-300 bg-white text-purple-800 cursor-pointer">
+                            <option value="">Semua subdimensi di atas: pilih nilai untuk semua siswa</option>
+                            {NILAI_OPTS.map(o => <option key={o} value={o}>Semua {o}</option>)}
+                            <option value="__kosong">Kosongkan semua</option>
+                          </select>
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
@@ -6200,7 +6349,7 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
                           <tr key={s.id} className="border-b border-slate-50 hover:bg-slate-50 transition">
                             <td className="p-2 text-center font-bold text-slate-400 text-xs border-r border-slate-100 sticky left-0 bg-white">{idx+1}</td>
                             <td className="p-2 font-bold text-slate-800 text-xs border-r border-slate-100 sticky left-9 bg-white truncate" style={{maxWidth:130}}>{s.nama}</td>
-                            {allColumns.map(({dimensi,sd}) => {
+                            {kolomTampil.map(({dimensi,sd}) => {
                               const key = `${dimensi}||${sd}`;
                               const val = pen[key]||'';
                               return (
@@ -6226,12 +6375,13 @@ const KokurikulerSection = ({ students, ctx, showToast }) => {
                         );
                       })}
                       {!students.length && (
-                        <tr><td colSpan={allColumns.length+3} className="p-6 text-center text-slate-400 text-xs">Belum ada siswa.</td></tr>
+                        <tr><td colSpan={kolomTampil.length+3} className="p-6 text-center text-slate-400 text-xs">Belum ada siswa.</td></tr>
                       )}
                     </tbody>
                   </table>
                 </div>
               </div>
+              )}
             </>
           )}
 
@@ -8912,6 +9062,10 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
     try { await setDoc(doc(db, 'users', ctx.dbId, 'students', s.id), { catatanWali: { [catatanKey]: teks } }, { merge: true }); }
     catch (err) { showToast('Gagal menyimpan catatan', 'error'); }
   };
+  const [dialogCetak, setDialogCetak] = useState(null);
+  const [pilihIdn, setPilihIdn] = useState(false);
+  const [pilihRek, setPilihRek] = useState(true);
+  const mintaCetak = (list) => { setPilihIdn(false); setPilihRek(true); setDialogCetak({ list }); };
   const [catatanDraft, setCatatanDraft] = useState('');
   const [showCatatan, setShowCatatan] = useState(false);
   const [catatanMassal, setCatatanMassal] = useState({});
@@ -9091,9 +9245,11 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
   };
 
   // ===== PDF =====
-  const handleCetak = async (list) => {
+  const handleCetak = async (list, opts) => {
+    const idnOn = opts ? opts.identitas : cetakIdentitas;
+    const rekOn = opts ? opts.rekap : cetakRekap;
     if (!isGenap) return showToast('Cetak PDF Buku Induk hanya tersedia di semester Genap', 'error');
-    if (!cetakIdentitas && !cetakRekap) return showToast('Pilih minimal satu bagian untuk dicetak', 'error');
+    if (!idnOn && !rekOn) return showToast('Pilih minimal satu bagian untuk dicetak', 'error');
     if (!list.length) return showToast('Belum ada data siswa', 'error');
     try {
       setPrinting(true);
@@ -9371,8 +9527,8 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
 
       let first = true;
       for (const s of list) {
-        if (cetakIdentitas) { if (!first) pdf.addPage(); first = false; drawIdentitas(s); }
-        if (cetakRekap) { if (!first) pdf.addPage(); first = false; drawRekap(s); }
+        if (idnOn) { if (!first) pdf.addPage(); first = false; drawIdentitas(s); }
+        if (rekOn) { if (!first) pdf.addPage(); first = false; drawRekap(s); }
       }
       const tahunFile = ctx.activeTahun.replace('/', '_');
       if (list.length === 1) {
@@ -9388,13 +9544,6 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
     }
     setPrinting(false);
   };
-
-  const renderCetakOpts = () => (
-    <div className="flex flex-wrap items-center gap-3 text-xs">
-      <label className="flex items-center gap-1.5 font-bold cursor-pointer"><input type="checkbox" checked={cetakIdentitas} onChange={e => setCetakIdentitas(e.target.checked)} /> Identitas (A–D)</label>
-      <label className="flex items-center gap-1.5 font-bold cursor-pointer"><input type="checkbox" checked={cetakRekap} onChange={e => setCetakRekap(e.target.checked)} /> Rekap Capaian Belajar</label>
-    </div>
-  );
 
   // ====== REVIEW (pratinjau data di layar, tanpa PDF) ======
   const renderReview = (s) => {
@@ -9481,7 +9630,28 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
       {renderReview(students.find(x => x.id === reviewSiswa.id) || reviewSiswa)}
       <div className="flex justify-end gap-2 pt-4 mt-4 border-t border-slate-100">
         <button onClick={() => setReviewSiswa(null)} className="px-4 py-2 border border-slate-200 rounded-xl font-bold text-slate-600 hover:bg-slate-50 text-sm">Tutup</button>
-        {isGenap && <button onClick={() => { const x = students.find(y => y.id === reviewSiswa.id) || reviewSiswa; setReviewSiswa(null); handleCetak([x]); }} disabled={printing} className="px-5 py-2 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 text-sm flex items-center gap-1.5 disabled:opacity-60"><Download size={14}/> Cetak PDF</button>}
+        {isGenap && <button onClick={() => { const x = students.find(y => y.id === reviewSiswa.id) || reviewSiswa; setReviewSiswa(null); mintaCetak([x]); }} disabled={printing} className="px-5 py-2 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 text-sm flex items-center gap-1.5 disabled:opacity-60"><Download size={14}/> Cetak PDF</button>}
+      </div>
+    </WideModal>
+  ) : null;
+
+  const dialogCetakModal = dialogCetak ? (
+    <WideModal isOpen={true} onClose={() => setDialogCetak(null)} title="Cetak Buku Induk">
+      <div className="space-y-3">
+        <p className="text-xs text-slate-500">Pilih halaman yang akan dicetak untuk <b>{dialogCetak.list.length === 1 ? dialogCetak.list[0].nama : `${dialogCetak.list.length} siswa`}</b>.</p>
+        <label className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer ${pilihRek ? 'border-purple-300 bg-purple-50' : 'border-slate-200'}`}>
+          <input type="checkbox" checked={pilihRek} onChange={e => setPilihRek(e.target.checked)} className="mt-0.5 w-4 h-4 accent-purple-700" />
+          <span><span className="block text-sm font-bold text-slate-800">Halaman Rekap Nilai</span><span className="block text-[11px] text-slate-500">Nilai Semester 1 &amp; 2, kokurikuler, ekstrakurikuler, kehadiran, dan keputusan.</span></span>
+        </label>
+        <label className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer ${pilihIdn ? 'border-purple-300 bg-purple-50' : 'border-slate-200'}`}>
+          <input type="checkbox" checked={pilihIdn} onChange={e => setPilihIdn(e.target.checked)} className="mt-0.5 w-4 h-4 accent-purple-700" />
+          <span><span className="block text-sm font-bold text-slate-800">Halaman Identitas (A–D)</span><span className="block text-[11px] text-slate-500">Biasanya cukup dicetak sekali, tidak tiap tahun.</span></span>
+        </label>
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <button onClick={() => setDialogCetak(null)} className="px-4 py-2 border border-slate-200 rounded-xl font-bold text-slate-600 hover:bg-slate-50 text-sm">Batal</button>
+          <button disabled={!pilihIdn && !pilihRek} onClick={() => { const l = dialogCetak.list; setDialogCetak(null); handleCetak(l, { identitas: pilihIdn, rekap: pilihRek }); }}
+            className="px-5 py-2 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 text-sm disabled:opacity-50 flex items-center gap-1.5"><Download size={14}/> Cetak</button>
+        </div>
       </div>
     </WideModal>
   ) : null;
@@ -9510,7 +9680,7 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
   if (selectedSiswa) {
     return (
       <div className="max-w-3xl mx-auto space-y-4 pb-10 animate-fade-in">
-        {reviewModal}{catatanModal}
+        {reviewModal}{catatanModal}{dialogCetakModal}
         <div className="rounded-2xl p-3 md:p-4 flex items-center justify-between" style={{background:'linear-gradient(135deg,#5b21b6 0%,#6d28d9 55%,#4338ca 100%)'}}>
           <div>
             <button onClick={() => setSelectedSiswa(null)} className="text-purple-200 text-xs font-bold mb-1 hover:text-white transition">← Kembali ke Daftar Siswa</button>
@@ -9610,7 +9780,6 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
                   className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl font-medium outline-none focus:ring-2 focus:ring-purple-500 text-sm" />
                 <p className="text-[11px] text-slate-400 mt-1">Tanggal ini akan dicetak pada bagian tanda tangan PDF.</p>
               </div>
-              <div className="bg-slate-50 border border-slate-100 rounded-xl p-3">{renderCetakOpts()}</div>
             </>
           ) : (
             <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-100 rounded-xl p-3 font-semibold">
@@ -9627,7 +9796,7 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
               <Eye size={16}/> Review Buku Induk
             </button>
             {isGenap && (
-              <button onClick={() => handleCetak([siswaAktif])} disabled={printing} className="px-5 py-2.5 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 transition shadow-lg shadow-purple-200 flex items-center gap-2 disabled:opacity-60">
+              <button onClick={() => mintaCetak([siswaAktif])} disabled={printing} className="px-5 py-2.5 bg-purple-700 text-white rounded-xl font-bold hover:bg-purple-800 transition shadow-lg shadow-purple-200 flex items-center gap-2 disabled:opacity-60">
                 <Download size={16}/> {printing ? 'Menyiapkan...' : 'Cetak PDF Buku Induk'}
               </button>
             )}
@@ -9640,15 +9809,14 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
   // ====== DAFTAR SISWA ======
   return (
     <div className="max-w-3xl mx-auto space-y-4 pb-10 animate-fade-in">
-      {reviewModal}{catatanModal}
+      {reviewModal}{catatanModal}{dialogCetakModal}
       <div className="rounded-2xl p-3 md:p-4" style={{background:'linear-gradient(135deg,#5b21b6 0%,#6d28d9 55%,#4338ca 100%)'}}>
         <h2 className="text-base font-black text-white">Rapor dan Buku Induk</h2>
         <p className="text-purple-200 text-xs mt-0.5">{isGenap ? 'Cetak Buku Induk per siswa' : 'Review Buku Induk per siswa'} · {ctx.activeSemester} · {ctx.activeTahun} · {ctx.loggedInKelas} · {students.length} Siswa</p>
         {isGenap ? (
           <div className="flex flex-wrap items-center gap-3 mt-3 text-white">
-            <div className="bg-white/15 rounded-xl px-3 py-1.5">{renderCetakOpts()}</div>
             <input type="date" value={tanggalBuku} onChange={e => setTanggalBuku(e.target.value)} className="bg-white/90 text-slate-800 rounded-lg px-2 py-1 text-xs font-bold outline-none" />
-            <button onClick={() => handleCetak([...(students || [])].sort((x, y) => x.nama.localeCompare(y.nama)))} disabled={printing}
+            <button onClick={() => mintaCetak([...(students || [])].sort((x, y) => x.nama.localeCompare(y.nama)))} disabled={printing}
               className="flex items-center gap-1.5 bg-white text-purple-800 px-3 py-1.5 rounded-xl font-bold text-xs hover:bg-purple-50 transition disabled:opacity-60">
               <Download size={13}/> {printing ? 'Menyiapkan...' : 'Cetak Semua Siswa (PDF)'}
             </button>
