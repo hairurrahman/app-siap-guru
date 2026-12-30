@@ -59,6 +59,34 @@ const isGuruMapel = (loggedInKelas) => GURU_MAPEL_LIST.includes(loggedInKelas);
 const isKelasAtas = (k) => { const m = String(k || '').match(/^Kelas\s*(\d)/); return !!m && (m[1] === '5' || m[1] === '6'); };
 
 // ==========================================
+// MAPEL PER KELAS (diatur Admin → tab "Mapel per Kelas"): daftar mapel & urutannya untuk Rekap Nilai, rapor, Buku Induk
+// ==========================================
+const KODING_KEY = 'Koding dan Kecerdasan Artifisial';
+const MAPEL_KELAS_CFG = {};   // { 'Kelas 1': ['PAI', 'Pendidikan Pancasila', ...] } — kosong = pakai standar
+const kelasNomor = (k) => { const m = String(k || '').match(/^Kelas\s*(\d)/); return m ? parseInt(m[1], 10) : 0; };
+// Standar: IPAS mulai kelas 3, Koding & KA untuk kelas 5 dan 6
+const mapelStandarKeys = (kelas) => {
+  const n = kelasNomor(kelas);
+  const keys = BUKU_INDUK_MAPEL.map(m => m.key).filter(k => !(k === 'IPAS' && n > 0 && n <= 2));
+  if (n >= 5) keys.push(KODING_KEY);
+  return keys;
+};
+const mapelKelasKeys = (kelas) => { const c = MAPEL_KELAS_CFG[kelas]; return (Array.isArray(c) && c.length) ? c : mapelStandarKeys(kelas); };
+const mapelBukuInduk = (kelas) => {
+  const semua = [...BUKU_INDUK_MAPEL, { key: KODING_KEY, label: KODING_KEY }];
+  return mapelKelasKeys(kelas).map(k => semua.find(m => m.key === k)).filter(Boolean);
+};
+const mapelGuruKelas = (kelas) => mapelBukuInduk(kelas).filter(m => !m.external).map(m => m.key);   // diajar guru kelas
+const kelasUntukMapel = (mapelKey) => KELAS_OPTIONS.filter(k => mapelKelasKeys(k).includes(mapelKey)); // kelas yang punya mapel ini
+const mapelKelasSig = (kelas) => (MAPEL_KELAS_CFG[kelas] || []).join('|');
+const mapelUntukJadwal = (kelas) => {
+  const kandidat = new Set([...BUKU_INDUK_MAPEL.map(m => m.key), KODING_KEY]);
+  const ok = new Set(mapelKelasKeys(kelas));
+  const dasar = MAPEL_OPTIONS_AK.filter(k => !kandidat.has(k) || ok.has(k));
+  return ok.has(KODING_KEY) ? [...dasar, KODING_KEY] : dasar;
+};
+
+// ==========================================
 // ADMIN — identitas sekolah & kepala sekolah (satu sumber untuk semua akun)
 // ==========================================
 const ADMIN_DB_ID = 'db_admin';
@@ -93,6 +121,7 @@ const useAdminData = (tahun) => {
   const [sekolah, setSekolah] = useState({});
   const [kepsek, setKepsek] = useState({});
   const [guru, setGuru] = useState({});
+  const [cfgVer, setCfgVer] = useState(0);
   const tahunKey = String(tahun || '').replace('/', '_');
   useEffect(() => {
     let unsubs = [];
@@ -103,10 +132,16 @@ const useAdminData = (tahun) => {
       unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', 'sekolah'), snap => setSekolah(snap.exists() ? snap.data() : {}), err));
       unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `kepsek_${tahunKey}`), snap => setKepsek(snap.exists() ? snap.data() : {}), err));
       unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', `guru_${tahunKey}`), snap => setGuru(snap.exists() ? snap.data() : {}), err));
+      // Mapel per kelas (diatur Admin) -> diterapkan ke seluruh aplikasi, lalu memicu render ulang
+      unsubs.push(onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', 'mapelKelas'), snap => {
+        Object.keys(MAPEL_KELAS_CFG).forEach(k => { delete MAPEL_KELAS_CFG[k]; });
+        if (snap.exists()) Object.entries(snap.data().kelas || {}).forEach(([k, v]) => { if (Array.isArray(v)) MAPEL_KELAS_CFG[k] = v; });
+        setCfgVer(v => v + 1);
+      }, err));
     });
     return () => { stop(); unsubs.forEach(u => u()); };
   }, [tahunKey]);
-  return { sekolah, kepsek, guru };
+  return { sekolah, kepsek, guru, cfgVer };
 };
 
 // ==========================================
@@ -1228,13 +1263,8 @@ const AkademikView = ({ ctx, settings, profile, showToast }) => {
   const [activeMenu, setActiveMenu] = React.useState('kalender');
   const [showRentangModal, setShowRentangModal] = React.useState(false);
 
-  // Koding dan Kecerdasan Artifisial hanya untuk guru kelas 5 dan kelas 6
-  const isKelas5Atau6Jadwal = ctx.loggedInKelas === 'Kelas 5' || ctx.loggedInKelas === 'Kelas 6';
-  const mapelOptionsJadwal = React.useMemo(() => (
-    isKelas5Atau6Jadwal
-      ? [...MAPEL_OPTIONS_AK, 'Koding dan Kecerdasan Artifisial']
-      : MAPEL_OPTIONS_AK
-  ), [isKelas5Atau6Jadwal]);
+  // Daftar mapel jadwal mengikuti pengaturan "Mapel per Kelas" (Admin)
+  const mapelOptionsJadwal = React.useMemo(() => mapelUntukJadwal(ctx.loggedInKelas), [ctx.loggedInKelas, mapelKelasSig(ctx.loggedInKelas)]);
 
   // ── State Kalender ──
   const [awal, setAwal]   = React.useState('');
@@ -2237,6 +2267,36 @@ const AdminPortal = ({ onLogout }) => {
     setTahun(v); setTahunCustom('');
   };
 
+  // ---------- Mapel per kelas (daftar & urutan di Rekap Nilai, rapor, Buku Induk) ----------
+  const [mkKelas, setMkKelas] = useState(KELAS_OPTIONS[0]);
+  const [mkDraft, setMkDraft] = useState({});
+  const [mkSalin, setMkSalin] = useState([]);
+  useEffect(() => onSnapshot(doc(db, 'users', ADMIN_DB_ID, 'data', 'mapelKelas'), snap => setMkDraft(snap.exists() ? (snap.data().kelas || {}) : {})), []);
+  const semuaMapel = [...BUKU_INDUK_MAPEL, { key: KODING_KEY, label: KODING_KEY }];
+  const mkAktifKeys = (k) => (mkDraft[k] && mkDraft[k].length ? mkDraft[k] : mapelStandarKeys(k));
+  const mkSet = (k, arr) => setMkDraft(prev => ({ ...prev, [k]: arr }));
+  const mkToggle = (key) => { const cur = mkAktifKeys(mkKelas); mkSet(mkKelas, cur.includes(key) ? cur.filter(x => x !== key) : [...cur, key]); };
+  const mkGeser = (key, dir) => {
+    const cur = [...mkAktifKeys(mkKelas)]; const i = cur.indexOf(key); const j = i + dir;
+    if (i < 0 || j < 0 || j >= cur.length) return;
+    [cur[i], cur[j]] = [cur[j], cur[i]]; mkSet(mkKelas, cur);
+  };
+  const mkReset = () => setMkDraft(prev => { const n = { ...prev }; delete n[mkKelas]; return n; });
+  const mkSalinKe = () => {
+    if (!mkSalin.length) return showToast('Pilih kelas tujuan dulu', 'error');
+    const cur = mkAktifKeys(mkKelas);
+    setMkDraft(prev => { const n = { ...prev }; mkSalin.forEach(k => { n[k] = [...cur]; }); return n; });
+    showToast(`Pengaturan ${mkKelas} disalin ke ${mkSalin.join(', ')}. Klik Simpan.`);
+    setMkSalin([]);
+  };
+  const simpanMapelKelas = async () => {
+    try {
+      const out = {}; KELAS_OPTIONS.forEach(k => { out[k] = mkAktifKeys(k); });
+      await setDoc(doc(db, 'users', ADMIN_DB_ID, 'data', 'mapelKelas'), { kelas: out });
+      showToast('Mapel per kelas tersimpan');
+    } catch (err) { showToast('Gagal menyimpan', 'error'); }
+  };
+
   // ---------- Guru (nama, NIP, guru pengganti Genap, reset password) ----------
   const [guruDraft, setGuruDraft] = useState({});
   const [resetId, setResetId] = useState(null);
@@ -2296,6 +2356,7 @@ const AdminPortal = ({ onLogout }) => {
 
   const tabs = [
     { id: 'sekolah', label: '🏫 Identitas Sekolah' },
+    { id: 'mapelkelas', label: '📋 Mapel per Kelas' },
     { id: 'kepsek', label: '👤 Kepala Sekolah' },
     { id: 'guru', label: '👩‍🏫 Guru' },
     { id: 'cetak', label: '🖨 Cetak Rapor & Buku Induk' },
@@ -2409,6 +2470,66 @@ const AdminPortal = ({ onLogout }) => {
               <div><label className={lbl}>NIP Kepala Sekolah</label><input className={inputCls} value={kepsekForm.nip} onChange={e => setKepsekForm({ ...kepsekForm, nip: e.target.value })} /></div>
               <p className="text-[11px] text-slate-500">Jika tahun ajaran ini belum diisi di sini, aplikasi memakai data kepala sekolah lama untuk tahun tersebut.</p>
               <button onClick={saveKepsek} className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition">Simpan Data Kepala Sekolah {tahun}</button>
+            </div>
+          )}
+
+          {tab === 'mapelkelas' && (
+            <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 space-y-4">
+              <h3 className="font-black text-slate-800">Mapel per Kelas &amp; Nomor Urut</h3>
+              <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-100 rounded-lg p-2.5 leading-relaxed">
+                Pilih mapel yang tampil untuk tiap kelas dan atur urutannya. Nomor urut di sini dipakai di <b>Rekap Nilai, rapor, dan Buku Induk</b>.
+                Mapel yang dimatikan tidak muncul untuk kelas itu (mis. <b>IPAS belum ada di Kelas 1 dan 2</b>); data nilai yang sudah ada tidak dihapus.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {KELAS_OPTIONS.map(k => (
+                  <button key={k} onClick={() => setMkKelas(k)} className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${mkKelas === k ? 'bg-purple-700 text-white shadow' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>{k}</button>
+                ))}
+              </div>
+              {(() => {
+                const aktifKeys = mkAktifKeys(mkKelas);
+                const nonaktif = semuaMapel.filter(m => !aktifKeys.includes(m.key));
+                return (
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-bold text-slate-600">Tampil di {mkKelas} ({aktifKeys.length} mapel)</p>
+                    {aktifKeys.map((key, i) => {
+                      const m = semuaMapel.find(x => x.key === key); if (!m) return null;
+                      return (
+                        <div key={key} className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-2">
+                          <span className="w-6 text-center text-xs font-black text-purple-700">{i + 1}</span>
+                          <input type="checkbox" checked onChange={() => mkToggle(key)} className="accent-purple-700 w-4 h-4" />
+                          <span className="flex-1 text-sm font-semibold text-slate-800">{m.label}</span>
+                          <span className="text-[10px] text-slate-400">{m.external ? 'guru mapel' : 'guru kelas'}</span>
+                          <button onClick={() => mkGeser(key, -1)} className="px-2 py-1 text-xs rounded bg-slate-100 text-slate-500 hover:bg-slate-200">▲</button>
+                          <button onClick={() => mkGeser(key, 1)} className="px-2 py-1 text-xs rounded bg-slate-100 text-slate-500 hover:bg-slate-200">▼</button>
+                        </div>
+                      );
+                    })}
+                    {nonaktif.length > 0 && <p className="text-xs font-bold text-slate-400 pt-2">Tidak ditampilkan di {mkKelas}</p>}
+                    {nonaktif.map(m => (
+                      <div key={m.key} className="flex items-center gap-2 border border-dashed border-slate-200 rounded-xl px-3 py-2 bg-slate-50">
+                        <span className="w-6 text-center text-xs text-slate-300">–</span>
+                        <input type="checkbox" checked={false} onChange={() => mkToggle(m.key)} className="accent-purple-700 w-4 h-4" />
+                        <span className="flex-1 text-sm text-slate-400">{m.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+              <div className="rounded-xl border border-slate-200 p-3 space-y-2">
+                <p className="text-xs font-bold text-slate-600">Salin pengaturan {mkKelas} ke kelas lain</p>
+                <div className="flex flex-wrap gap-2">
+                  {KELAS_OPTIONS.filter(k => k !== mkKelas).map(k => (
+                    <label key={k} className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold cursor-pointer ${mkSalin.includes(k) ? 'bg-purple-50 border-purple-300 text-purple-800' : 'bg-white border-slate-200 text-slate-500'}`}>
+                      <input type="checkbox" checked={mkSalin.includes(k)} onChange={() => setMkSalin(p => p.includes(k) ? p.filter(x => x !== k) : [...p, k])} className="accent-purple-700" /> {k}
+                    </label>
+                  ))}
+                </div>
+                <div className="flex gap-2">
+                  <button onClick={mkSalinKe} className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-bold hover:bg-indigo-700">Salin</button>
+                  <button onClick={mkReset} className="px-3 py-1.5 bg-slate-100 text-slate-600 rounded-lg text-xs font-bold hover:bg-slate-200">Kembalikan {mkKelas} ke standar</button>
+                </div>
+              </div>
+              <button onClick={simpanMapelKelas} className="w-full bg-purple-700 text-white font-bold py-3 rounded-xl hover:bg-purple-800 transition">Simpan Mapel per Kelas</button>
             </div>
           )}
 
@@ -4101,9 +4222,7 @@ const Dashboard = ({ profile, students, attendance, journals, grades, ctx, setAc
 const StatistikView = ({ students, allStudentsByKelas, attendance, grades, journals, ctx, guruMapelMode, mapelGuru }) => {
   // Interval KKTP disimpan per mata pelajaran (tingkat kesukaran tiap mapel bisa berbeda)
   const { getIv, saveIv } = useKktpIntervals(ctx.dbId);
-  const MAPEL_STAT = (ctx.loggedInKelas === 'Kelas 5' || ctx.loggedInKelas === 'Kelas 6')
-    ? [...MAPEL_OPTIONS, 'Koding dan Kecerdasan Artifisial']
-    : MAPEL_OPTIONS;
+  const MAPEL_STAT = mapelGuruKelas(ctx.loggedInKelas);
   const [selMapelIv, setSelMapelIv] = useState(MAPEL_STAT[0]);
   const mapelIv = guruMapelMode && mapelGuru ? mapelGuru : selMapelIv;
   const kktpInterval = getIv(mapelIv);
@@ -5378,13 +5497,8 @@ const JournalSection = ({ journals, attendance, students, ctx, showToast, settin
   const [showRekap, setShowRekap] = useState(false);
   const [showModal, setShowModal] = useState(false);
 
-  // Koding dan Kecerdasan Artifisial hanya untuk guru kelas 5 dan kelas 6
-  const isKelas5Atau6Jurnal = ctx.loggedInKelas === 'Kelas 5' || ctx.loggedInKelas === 'Kelas 6';
-  const mapelOptionsJurnal = React.useMemo(() => (
-    isKelas5Atau6Jurnal
-      ? [...MAPEL_OPTIONS, 'Koding dan Kecerdasan Artifisial']
-      : MAPEL_OPTIONS
-  ), [isKelas5Atau6Jurnal]);
+  // Daftar mapel jurnal mengikuti pengaturan "Mapel per Kelas" (Admin)
+  const mapelOptionsJurnal = React.useMemo(() => mapelGuruKelas(ctx.loggedInKelas), [ctx.loggedInKelas, mapelKelasSig(ctx.loggedInKelas)]);
 
   // Helper: hitung kehadiran siswa untuk tanggal tertentu
   const getKehadiranSummary = (tanggal) => {
@@ -5732,13 +5846,7 @@ const ToolsSection = ({ tools, ctx, showToast, guruMapelMode }) => {
   const LAINNYA_CATEGORIES = ['Kokurikuler', 'Lainnya'];
   const ALL_CATEGORIES = [...MAPEL_CATEGORIES, ...LAINNYA_CATEGORIES];
 
-  // Koding dan Kecerdasan Artifisial hanya untuk guru kelas 5 dan kelas 6
-  const isKelas5Atau6Tools = !guruMapelMode && (ctx.loggedInKelas === 'Kelas 5' || ctx.loggedInKelas === 'Kelas 6');
-  const mapelOptionsTools = React.useMemo(() => (
-    isKelas5Atau6Tools
-      ? [...MAPEL_OPTIONS, 'Koding dan Kecerdasan Artifisial']
-      : MAPEL_OPTIONS
-  ), [isKelas5Atau6Tools]);
+  const mapelOptionsTools = React.useMemo(() => mapelGuruKelas(ctx.loggedInKelas), [ctx.loggedInKelas, mapelKelasSig(ctx.loggedInKelas)]);
 
   // Tab: nama mapel/kelas, atau 'lainnya'
   const TAB_OPTIONS = guruMapelMode
@@ -7321,15 +7429,11 @@ const EkstrakurikulerSection = ({ students, ctx, showToast }) => {
 
 
 const GradesSection = ({ students, grades, attendance, ctx, showToast, tpNilaiAktif }) => {
-  // Koding dan Kecerdasan Artifisial hanya untuk guru kelas 5 dan kelas 6
-  const isKelas5Atau6Nilai = ctx.loggedInKelas === 'Kelas 5' || ctx.loggedInKelas === 'Kelas 6';
-  const mapelOptionsRekap = React.useMemo(() => (
-    isKelas5Atau6Nilai
-      ? [...MAPEL_OPTIONS, 'Koding dan Kecerdasan Artifisial']
-      : MAPEL_OPTIONS
-  ), [isKelas5Atau6Nilai]);
+  // Daftar mapel Rekap Nilai mengikuti pengaturan "Mapel per Kelas" (Admin)
+  const mapelOptionsRekap = React.useMemo(() => mapelGuruKelas(ctx.loggedInKelas), [ctx.loggedInKelas, mapelKelasSig(ctx.loggedInKelas)]);
 
-  const [mapelAktif, setMapelAktif]       = useState(MAPEL_OPTIONS[0]);
+  const [mapelAktif, setMapelAktif]       = useState(mapelOptionsRekap[0] || MAPEL_OPTIONS[0]);
+  React.useEffect(() => { if (mapelOptionsRekap.length && !mapelOptionsRekap.includes(mapelAktif)) setMapelAktif(mapelOptionsRekap[0]); }, [mapelOptionsRekap]);
   const [activeTab, setActiveTab]         = useState('sumatif');
   const [tpList, setTpList]               = useState([]);
   const [nilaiSettings, setNilaiSettings] = useState({ jumlahS: 4, bobotS: 70, bobotSAS: 30 });
@@ -8423,7 +8527,10 @@ const JournalSectionGuruMapel = ({ journals, allStudentsByKelas, allAttendanceBy
 // Tab: Sumatif | Formatif TP | Kokurikuler
 // ==========================================
 const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, mapelGuru, tpNilaiAktif }) => {
-  const [kelasAktif, setKelasAktif] = useState(KELAS_OPTIONS[0]);
+  const kelasMapel = kelasUntukMapel(mapelGuru);
+  const kelasPilihan = kelasMapel.length ? kelasMapel : KELAS_OPTIONS;
+  const [kelasAktif, setKelasAktif] = useState(kelasPilihan[0]);
+  React.useEffect(() => { if (!kelasPilihan.includes(kelasAktif)) setKelasAktif(kelasPilihan[0]); }, [kelasPilihan.join('|')]);
   const [activeTab, setActiveTab] = useState('sumatif'); // 'sumatif' | 'formatif' | 'kokurikuler'
   const [tpList, setTpList] = useState([]);
   const [nilaiSettings, setNilaiSettings] = useState({ jumlahS: 4, bobotS: 70, bobotSAS: 30 });
@@ -8522,7 +8629,7 @@ const GradesSectionGuruMapel = ({ allStudentsByKelas, grades, ctx, showToast, ma
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <select value={kelasAktif} onChange={e=>{setKelasAktif(e.target.value);}} className="bg-white/20 border border-white/30 text-white px-2 py-1.5 rounded-xl font-bold text-xs outline-none">
-              {KELAS_OPTIONS.map(k=><option key={k} value={k} style={{background:'#5b21b6'}}>{k}</option>)}
+              {kelasPilihan.map(k=><option key={k} value={k} style={{background:'#5b21b6'}}>{k}</option>)}
             </select>
             {activeTab==='sumatif' && (
               <>
@@ -8838,13 +8945,8 @@ const BukuIndukSection = ({ students, grades, attendance, gradesTahun, attendanc
   const gradesSemua = gradesTahun || grades || [];
   const attendanceSemua = attendanceTahun || attendance || [];
 
-  // Koding dan Kecerdasan Artifisial hanya untuk guru kelas 5 dan kelas 6
-  const isKelas5Atau6 = isKelasAtas(ctx.loggedInKelas);
-  const bukuIndukMapelList = React.useMemo(() => (
-    isKelas5Atau6
-      ? [...BUKU_INDUK_MAPEL, { key: 'Koding dan Kecerdasan Artifisial', label: 'Koding dan Kecerdasan Artifisial' }]
-      : BUKU_INDUK_MAPEL
-  ), [isKelas5Atau6]);
+  // Daftar mapel (dan nomor urut) rapor & Buku Induk mengikuti pengaturan "Mapel per Kelas" (Admin)
+  const bukuIndukMapelList = React.useMemo(() => mapelBukuInduk(ctx.loggedInKelas), [ctx.loggedInKelas, mapelKelasSig(ctx.loggedInKelas)]);
 
   const EXTERNAL_DBIDS = ['db_guru_pai', 'db_guru_pjok', 'db_guru_bahasa_inggris'];
   const MAPEL_DBID_BY_KEY = { PAI: 'db_guru_pai', PJOK: 'db_guru_pjok', 'Bahasa Inggris': 'db_guru_bahasa_inggris' };
